@@ -39,14 +39,13 @@ HARDWARE_QUALITY = {
 }
 SOFTWARE_QUALITY = ["-preset", "veryfast", "-crf", "18"]
 
-# CRF (higher = smaller), frame-rate cap (0 = keep source), voice bitrate
 SIZE_LEVELS = {
     "Balanced": (40, 0, "32k"),
     "Small": (50, 0, "32k"),
     "Tiny": (55, 15, "24k"),
 }
 
-# sRGB color space with FULL (PC) range prevents washed-out colors on desktop recordings
+# sRGB color space with FULL (PC) range prevents washed-out colors and color crushing
 COLOR_PROFILE = [
     "-colorspace", "bt709", "-color_primaries", "bt709",
     "-color_trc", "iec61966-2-1", "-color_range", "pc",
@@ -123,20 +122,24 @@ def source_args(area: Area, fps: int, use_dda: bool) -> list[str]:
             "-i", "desktop"]
 
 
-def video_filter(
-    encoder: str, brightness: int, contrast: int, high_quality: bool, pixel_format: str, max_height: int, actual_height: int
-) -> str:
-    # lanczos provides the sharpest downscaling for text/UI elements
-    flags = "lanczos+accurate_rnd+full_chroma_int"
+def video_filter(brightness: int, contrast: int, pixel_format: str, max_height: int, actual_height: int) -> str:
+    """Ensures sharp scaling and prevents color bleeding via accurate rounding and full chroma."""
+    steps = []
+    # Force PC range and bt709 matrix to prevent color shifting (e.g., purple turning reddish)
+    base_flags = "out_color_matrix=bt709:out_range=pc:flags=accurate_rnd+full_chroma_int"
     
     if actual_height > max_height:
-        scale_step = f"scale=-2:{max_height}:out_color_matrix=bt709:out_range=pc:flags={flags}"
+        # Lanczos is the sharpest resampling algorithm for downscaling text/UI
+        steps.append(f"scale=-2:{max_height}:out_color_matrix=bt709:out_range=pc:flags=lanczos+accurate_rnd+full_chroma_int")
     else:
-        scale_step = f"scale=out_color_matrix=bt709:out_range=pc:flags={flags}"
+        # Apply color space conversion even if not scaling, to guarantee correct mapping
+        steps.append(f"scale={base_flags}")
         
-    steps = [scale_step, f"format={pixel_format}"]
+    steps.append(f"format={pixel_format}")
+    
     if brightness or contrast:
         steps.append(f"eq=brightness={brightness / 200}:contrast={1 + contrast / 100}")
+        
     return ",".join(steps)
 
 
@@ -233,17 +236,19 @@ class Segment:
         if cfg.lossless:
             quality = ["-preset", "ultrafast", "-crf", "0"]
             encoder = "libx264"
+            pixel_format = "gbrp"  # True RGB, zero color loss
         elif cfg.high_quality:
             quality = ["-preset", "slow", "-crf", "14"]
             encoder = "libx264"
+            pixel_format = cfg.pixel_format  # Ideally yuv444p for sharp text
         else:
             encoder = cfg.encoder
             quality = HARDWARE_QUALITY.get(encoder, SOFTWARE_QUALITY)
+            pixel_format = cfg.pixel_format
             
         filters = video_filter(
-            encoder, cfg.brightness, cfg.contrast, 
-            cfg.high_quality or cfg.lossless, cfg.pixel_format, 
-            cfg.max_height, cfg.area.h
+            cfg.brightness, cfg.contrast, 
+            pixel_format, cfg.max_height, cfg.area.h
         )
         
         command = [
@@ -369,13 +374,10 @@ def window_areas() -> dict[str, Area]:
 
 
 class Bar(tk.Toplevel):
-    """Floating recording controls, hidden from the capture itself and now draggable."""
-
     def __init__(self, app: "App") -> None:
         super().__init__(app.root, bg="#202020")
         self.overrideredirect(True)
         self.attributes("-topmost", True)
-        
         self._drag_data = {"x": 0, "y": 0}
 
         style = {"bg": "#202020", "fg": "white", "font": ("Segoe UI", 11, "bold")}
@@ -395,7 +397,6 @@ class Bar(tk.Toplevel):
         self.update_idletasks()
         x = (self.winfo_screenwidth() - self.winfo_reqwidth()) // 2
         self.geometry(f"+{x}+8")
-        
         hwnd = ctypes.windll.user32.GetAncestor(self.winfo_id(), 2)
         ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x11)
 
@@ -427,7 +428,7 @@ class App:
         self.windows: dict[str, Area] = {}
         self.events: queue.Queue[Callable[[], None]] = queue.Queue()
 
-        self.status = tk.StringVar(value=f"Ready | Encoder: {self.encoder} | Auto: {self.auto_fps} FPS, {self.max_height}p")
+        self.status = tk.StringVar(value=f"Ready | Encoder: {self.encoder} | Auto: {self.auto_fps} FPS")
         self._build()
         threading.Thread(target=self._hotkeys, daemon=True).start()
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -462,7 +463,7 @@ class App:
         
         self.mode = tk.StringVar(value="Full screen")
         self.window = tk.StringVar()
-        self.fps = tk.StringVar(value="Auto")
+        self.fps = tk.StringVar(value="60") # Default to 60 for smoother recording
         
         add_combo(capture_frame, 0, "Source:", self.mode, ["Full screen", "Region", "Window"])
         win_combo = add_combo(capture_frame, 1, "Window:", self.window, [])
@@ -472,18 +473,20 @@ class App:
         quality_frame = ttk.LabelFrame(main_frame, text="Quality & Encoding", padding=10)
         quality_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=5)
         
-        self.quality = tk.StringVar(value="High Quality (GPU)")
-        self.pixel_format = tk.StringVar(value="yuv420p (Standard)")
+        self.quality = tk.StringVar(value="Sharp Text (CPU)") # Default to sharp text to prevent bleeding
+        self.pixel_format = tk.StringVar(value="yuv444p (No Color Loss)")
         self.size = tk.StringVar(value="Small")
         
         add_combo(quality_frame, 0, "Preset:", self.quality, ["High Quality (GPU)", "Sharp Text (CPU)", "Lossless (CPU)"])
-        add_combo(quality_frame, 1, "Color Format:", self.pixel_format, ["yuv420p (Standard)", "yuv444p (Sharp Text)"])
+        add_combo(quality_frame, 1, "Color Format:", self.pixel_format, ["yuv420p (Standard)", "yuv444p (No Color Loss)"])
         add_combo(quality_frame, 2, "Compress Size:", self.size, list(SIZE_LEVELS))
+        
+        ttk.Label(quality_frame, text="💡 Tip: 'Sharp Text (CPU)' + 'yuv444p' ব্যবহার করুন কালার ব্লিডিং সম্পূর্ণ বন্ধ করতে।", 
+                  foreground="#4CAF50", font=("Segoe UI", 9)).grid(row=3, column=0, columnspan=2, sticky="w", pady=(5,0))
 
         audio_frame = ttk.LabelFrame(main_frame, text="Audio Settings", padding=10)
         audio_frame.grid(row=3, column=0, columnspan=2, sticky="ew", pady=5)
         
-        # Default: System ON, Mic OFF
         self.system = tk.BooleanVar(value=True if pyaudio else False)
         self.mic = tk.BooleanVar(value=False)
         
@@ -671,7 +674,16 @@ class App:
         time.sleep(0.3)
         OUT_DIR.mkdir(parents=True, exist_ok=True)
         path = OUT_DIR / f"shot_{time.strftime('%Y%m%d_%H%M%S')}.png"
-        result = run_ffmpeg([*source_args(area, 30, self.use_dda), "-frames:v", "1", str(path)])
+        
+        # FORCE RGB24: This guarantees 100% pixel-perfect color accuracy for screenshots
+        # bypassing any YUV chroma subsampling that causes color bleeding.
+        result = run_ffmpeg([
+            *source_args(area, 30, self.use_dda), 
+            "-pix_fmt", "rgb24", 
+            "-frames:v", "1", 
+            str(path)
+        ])
+        
         if result.returncode:
             self.status.set(result.stderr[-300:])
         else:
