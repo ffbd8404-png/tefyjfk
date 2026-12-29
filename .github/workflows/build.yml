@@ -1,0 +1,16 @@
+name: build
+on: workflow_dispatch
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install nuitka pyaudiowpatch
+      - run: python -m nuitka --mode=onefile --enable-plugin=tk-inter --windows-console-mode=disable --assume-yes-for-downloads recorder.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recorder-windows
+          path: recorder.exe
