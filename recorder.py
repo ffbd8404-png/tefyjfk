@@ -52,6 +52,197 @@ COLOR_PROFILE = [
 ]
 
 
+BG, CARD, LINE = "#101218", "#1b1e27", "#2c313f"
+TEXT, MUTED = "#f5f5f7", "#98a0b3"
+RED, BLUE, AMBER, GREEN = "#ff453a", "#0a84ff", "#ffc14d", "#30d158"
+SCALE = 1.0  # set from the monitor DPI at startup
+
+
+def px(value: float) -> int:
+    return round(value * SCALE)
+
+
+def rounded(canvas: tk.Canvas, x1: int, y1: int, x2: int, y2: int, r: int,
+            fill: str, outline: str = "", tags: str = "") -> int:
+    r = max(0, min(r, (x2 - x1) // 2, (y2 - y1) // 2))
+    points = (x1 + r, y1, x1 + r, y1, x2 - r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+              x2, y1 + r, x2, y2 - r, x2, y2 - r, x2, y2, x2 - r, y2, x2 - r, y2,
+              x1 + r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y2 - r, x1, y1 + r,
+              x1, y1 + r, x1, y1)
+    return canvas.create_polygon(points, smooth=True, fill=fill,
+                                 outline=outline, tags=tags)
+
+
+class Control(tk.Canvas):
+    def __init__(self, parent: tk.Widget, width: int, height: int) -> None:
+        super().__init__(parent, width=px(width), height=px(height), bg=parent["bg"],
+                         highlightthickness=0, cursor="hand2", takefocus=1)
+        self.w, self.h = px(width), px(height)
+        self.bind("<FocusIn>", lambda _: self.draw())
+        self.bind("<FocusOut>", lambda _: self.draw())
+
+    def ring(self) -> str:
+        return TEXT if self.focus_displayof() == self else ""
+
+    def draw(self) -> None:
+        raise NotImplementedError
+
+
+class PillButton(Control):
+    def __init__(self, parent: tk.Widget, text: str, command: Callable[[], object],
+                 color: str = LINE, width: int = 150, height: int = 42) -> None:
+        super().__init__(parent, width, height)
+        self.text, self.command, self.color, self.hover = text, command, color, False
+        for event in ("<ButtonRelease-1>", "<Return>", "<space>"):
+            self.bind(event, lambda _: self.command())
+        self.bind("<Enter>", lambda _: self._hover(True))
+        self.bind("<Leave>", lambda _: self._hover(False))
+        self.draw()
+
+    def _hover(self, value: bool) -> None:
+        self.hover = value
+        self.draw()
+
+    def __setitem__(self, key: str, value: str) -> None:
+        if key == "text":
+            self.text = value
+            self.draw()
+        else:
+            super().__setitem__(key, value)
+
+    def draw(self) -> None:
+        self.delete("all")
+        rounded(self, 1, 1, self.w - 1, self.h - 1, self.h // 2, self.color,
+                TEXT if self.hover else self.ring())
+        self.create_text(self.w // 2, self.h // 2, text=self.text, fill="white",
+                         font=("Segoe UI Semibold", 10))
+
+
+class Segmented(Control):
+    """Capsule picker with a gliding highlight."""
+
+    def __init__(self, parent: tk.Widget, variable: tk.StringVar,
+                 options: dict[str, str], width: int = 300) -> None:
+        super().__init__(parent, width, 36)
+        self.variable, self.values = variable, list(options)
+        self.labels = list(options.values())
+        self.step = (self.w - px(8)) / len(self.values)
+        self.position = float(self.values.index(variable.get()))
+        self.job: str | None = None
+        self.bind("<ButtonRelease-1>", lambda e: self._pick(int((e.x - px(4)) // self.step)))
+        self.bind("<Left>", lambda _: self._pick(self._index() - 1))
+        self.bind("<Right>", lambda _: self._pick(self._index() + 1))
+        variable.trace_add("write", lambda *_: self._glide())
+        self.draw()
+
+    def _index(self) -> int:
+        return self.values.index(self.variable.get())
+
+    def _pick(self, index: int) -> None:
+        self.focus_set()
+        self.variable.set(self.values[max(0, min(index, len(self.values) - 1))])
+
+    def _glide(self) -> None:
+        if self.job:
+            self.after_cancel(self.job)
+        gap = self._index() - self.position
+        self.position += gap * 0.3
+        if abs(gap) < 0.02:
+            self.position = float(self._index())
+        self.job = (self.after(15, self._glide)
+                    if self.position != self._index() else None)
+        self.draw()
+
+    def draw(self) -> None:
+        self.delete("all")
+        rounded(self, 0, 0, self.w - 1, self.h - 1, self.h // 2, BG, self.ring() or LINE)
+        left = px(4) + round(self.position * self.step)
+        rounded(self, left, px(4), left + round(self.step), self.h - px(4), self.h // 2, "#474e63")
+        for i, label in enumerate(self.labels):
+            self.create_text(px(4) + round((i + 0.5) * self.step), self.h // 2, text=label,
+                             fill=TEXT if i == self._index() else MUTED,
+                             font=("Segoe UI Semibold", 9))
+
+
+class Switch(Control):
+    def __init__(self, parent: tk.Widget, variable: tk.BooleanVar, enabled: bool = True) -> None:
+        super().__init__(parent, 46, 26)
+        self.variable, self.enabled = variable, enabled
+        for event in ("<ButtonRelease-1>", "<space>"):
+            self.bind(event, lambda _: self._flip())
+        self.draw()
+
+    def _flip(self) -> None:
+        if self.enabled:
+            self.variable.set(not self.variable.get())
+            self.draw()
+
+    def draw(self) -> None:
+        self.delete("all")
+        on = self.variable.get()
+        rounded(self, 0, 0, self.w - 1, self.h - 1, self.h // 2,
+                GREEN if on else LINE, self.ring())
+        x = self.w - self.h + px(3) if on else px(3)
+        self.create_oval(x, px(3), x + self.h - px(6), self.h - px(3), fill=TEXT, outline="")
+
+
+class Slider(Control):
+    def __init__(self, parent: tk.Widget, variable: tk.IntVar) -> None:
+        super().__init__(parent, 220, 28)
+        self.variable = variable
+        self.bind("<ButtonPress-1>", self._drag)
+        self.bind("<B1-Motion>", self._drag)
+        self.bind("<Double-Button-1>", lambda _: self._set(0))
+        self.bind("<Left>", lambda _: self._set(variable.get() - 1))
+        self.bind("<Right>", lambda _: self._set(variable.get() + 1))
+        self.draw()
+
+    def _drag(self, event: tk.Event) -> None:
+        self.focus_set()
+        self._set(round((event.x - px(8)) / (self.w - px(52)) * 100 - 50))
+
+    def _set(self, value: int) -> None:
+        self.variable.set(max(-50, min(value, 50)))
+        self.draw()
+
+    def draw(self) -> None:
+        self.delete("all")
+        value, mid, end = self.variable.get(), self.h // 2, self.w - px(44)
+        x = px(8) + round((value + 50) / 100 * (end - px(8)))
+        rounded(self, px(8), mid - px(3), end, mid + px(3), px(3), LINE)
+        self.create_line((px(8) + end) // 2, mid, x, mid, fill=BLUE, width=px(6))
+        self.create_oval(x - px(8), mid - px(8), x + px(8), mid + px(8),
+                         fill=TEXT, outline=self.ring())
+        self.create_text(self.w, mid, text=f"{value:+d}" if value else "0",
+                         anchor="e", fill=MUTED, font=("Segoe UI", 9))
+
+
+class Card(tk.Canvas):
+    """Rounded panel; put widgets in .body."""
+
+    def __init__(self, parent: tk.Widget, title: str) -> None:
+        super().__init__(parent, bg=parent["bg"], highlightthickness=0)
+        self.body = tk.Frame(self, bg=CARD)
+        self.body.columnconfigure(1, weight=1)
+        tk.Label(self.body, text=title, bg=CARD, fg=TEXT, font=("Segoe UI Semibold", 12)).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, px(6)))
+        self.item = self.create_window(px(16), px(14), window=self.body, anchor="nw")
+        self.body.update_idletasks()
+        self.configure(width=self.body.winfo_reqwidth() + px(32),
+                       height=self.body.winfo_reqheight() + px(28))
+        self.bind("<Configure>", self._paint)
+
+    def fit(self) -> None:
+        self.body.update_idletasks()
+        self.configure(width=self.body.winfo_reqwidth() + px(32),
+                       height=self.body.winfo_reqheight() + px(28))
+
+    def _paint(self, event: tk.Event) -> None:
+        self.delete("panel")
+        rounded(self, 1, 1, event.width - 2, event.height - 2, px(18), CARD, LINE, "panel")
+        self.itemconfigure(self.item, width=event.width - px(32))
+
+
 @dataclass(frozen=True)
 class Area:
     x: int
@@ -374,40 +565,85 @@ def window_areas() -> dict[str, Area]:
 
 
 class Bar(tk.Toplevel):
+    """Floating timer and controls: draggable and hidden from the capture."""
+
     def __init__(self, app: "App") -> None:
-        super().__init__(app.root, bg="#202020")
+        super().__init__(app.root, bg=CARD, cursor="fleur")
+        self.app = app
         self.overrideredirect(True)
         self.attributes("-topmost", True)
-        self._drag_data = {"x": 0, "y": 0}
+        self._offset: tuple[int, int] | None = None
 
-        style = {"bg": "#202020", "fg": "white", "font": ("Segoe UI", 11, "bold")}
-        button_style = {**style, "bd": 0, "activebackground": "#404040", "padx": 10, "relief": "flat"}
-        
-        self.dot = tk.Label(self, text="●", **{**style, "fg": "#ff3b30"})
-        self.clock = tk.Label(self, text="00:00", width=7, **style)
-        self.pause = tk.Button(self, text="⏸ Pause", width=9, command=app.toggle_pause, **button_style)
-        stop = tk.Button(self, text="■ Stop", command=app.stop, **button_style)
-        
-        widgets = [self.dot, self.clock, self.pause, stop]
-        for widget in widgets:
-            widget.pack(side="left", padx=6, pady=8)
-            widget.bind("<ButtonPress-1>", self._start_drag)
-            widget.bind("<B1-Motion>", self._on_drag)
-            
+        body = tk.Frame(self, bg=CARD, padx=px(20), pady=px(10))
+        body.pack()
+        self.dot = tk.Canvas(body, width=px(14), height=px(14), bg=CARD, highlightthickness=0)
+        self.light = self.dot.create_oval(1, 1, px(12), px(12), fill=RED, outline="")
+        self.dot.pack(side="left")
+        times = tk.Frame(body, bg=CARD)
+        times.pack(side="left", padx=px(10))
+        self.clock = tk.Label(times, text="00:00:00", width=8, anchor="w", bg=CARD,
+                              fg=TEXT, font=("Segoe UI Semibold", 18))
+        self.clock.pack(anchor="w")
+        self.state_text = tk.Label(times, text="Recording", bg=CARD, fg=RED,
+                                   font=("Segoe UI Semibold", 9))
+        self.state_text.pack(anchor="w")
+
+        info = tk.Frame(body, bg=CARD)
+        info.pack(side="left", padx=(px(6), px(16)))
+        cfg = app.cfg
+        sound = " and ".join(n for n, on in (("System", cfg.system), ("Mic", cfg.mic)) if on)
+        self.size_text = tk.Label(info, text="0.0 MB", bg=CARD, fg=TEXT,
+                                  font=("Segoe UI Semibold", 10))
+        self.size_text.pack(anchor="w")
+        for line in (f"{cfg.area.w}×{cfg.area.h} at {cfg.fps} fps",
+                     f"Audio: {sound or 'Off'}"):
+            tk.Label(info, text=line, bg=CARD, fg=MUTED, font=("Segoe UI", 8)).pack(anchor="w")
+
+        self.pause = PillButton(body, "⏸ Pause", app.toggle_pause, width=100, height=38)
+        self.pause.pack(side="left", padx=px(4))
+        PillButton(body, "■ Stop", app.stop, RED, width=86, height=38).pack(side="left")
+
+        self.bind("<ButtonPress-1>", self._start_drag)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._end_drag)
+
         self.update_idletasks()
-        x = (self.winfo_screenwidth() - self.winfo_reqwidth()) // 2
-        self.geometry(f"+{x}+8")
-        hwnd = ctypes.windll.user32.GetAncestor(self.winfo_id(), 2)
-        ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x11)
-
-    def _start_drag(self, event):
-        self._drag_data["x"] = event.x
-        self._drag_data["y"] = event.y
-
-    def _on_drag(self, event):
-        x = self.winfo_pointerx() - self._drag_data["x"]
-        y = self.winfo_pointery() - self._drag_data["y"]
+        width, height = self.winfo_reqwidth(), self.winfo_reqheight()
+        default = ((self.winfo_screenwidth() - width) // 2, px(12))
+        x, y = app.bar_position or default
         self.geometry(f"+{x}+{y}")
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetAncestor(self.winfo_id(), 2)
+        region = ctypes.windll.gdi32.CreateRoundRectRgn(
+            0, 0, width + 1, height + 1, height, height)
+        user32.SetWindowRgn(hwnd, region, True)
+        # 0x11 = WDA_EXCLUDEFROMCAPTURE (Windows 10 version 2004 or newer)
+        if not user32.SetWindowDisplayAffinity(hwnd, 0x11):
+            self.size_text["fg"] = AMBER
+            tk.Label(info, text="Bar is visible in video", bg=CARD, fg=AMBER).pack()
+
+    def refresh(self, seconds: int, running: bool, size: int) -> None:
+        minutes, sec = divmod(seconds, 60)
+        hours, minutes = divmod(minutes, 60)
+        self.clock["text"] = f"{hours:02}:{minutes:02}:{sec:02}"
+        color = RED if running else AMBER
+        self.state_text.configure(text="Recording" if running else "Paused", fg=color)
+        blink = running and int(time.monotonic() * 2) % 2
+        self.dot.itemconfigure(self.light, fill=CARD if blink else color)
+        self.size_text["text"] = f"{size / 1_048_576:.1f} MB"
+
+    def _start_drag(self, event: tk.Event) -> None:
+        if not isinstance(event.widget, PillButton):
+            self._offset = (event.x_root - self.winfo_x(), event.y_root - self.winfo_y())
+
+    def _on_drag(self, event: tk.Event) -> None:
+        if self._offset:
+            x, y = event.x_root - self._offset[0], event.y_root - self._offset[1]
+            self.app.bar_position = (x, y)
+            self.geometry(f"+{x}+{y}")
+
+    def _end_drag(self, _: tk.Event) -> None:
+        self._offset = None
 
 
 class App:
@@ -420,6 +656,7 @@ class App:
         self.cfg: Settings | None = None
         self.segment: Segment | None = None
         self.bar: Bar | None = None
+        self.bar_position: tuple[int, int] | None = None
         self.folder = Path()
         self.parts: list[Path] = []
         self.elapsed = 0.0
@@ -434,86 +671,117 @@ class App:
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._poll()
 
+    def _theme(self) -> None:
+        global SCALE
+        SCALE = self.root.winfo_fpixels("1i") / 96
+        self.root.configure(bg=BG)
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("TCombobox", fieldbackground=BG, background=LINE, foreground=TEXT,
+                        arrowcolor=TEXT, bordercolor=LINE, lightcolor=BG, darkcolor=BG,
+                        padding=px(5))
+        style.map("TCombobox", fieldbackground=[("readonly", BG)],
+                  foreground=[("readonly", TEXT)], selectbackground=[("readonly", BG)],
+                  selectforeground=[("readonly", TEXT)])
+        for option, value in (("background", CARD), ("foreground", TEXT),
+                              ("selectBackground", BLUE)):
+            self.root.option_add(f"*TCombobox*Listbox.{option}", value)
+
+    def _label(self, card: Card, row: int, text: str) -> None:
+        tk.Label(card.body, text=text, bg=CARD, fg=MUTED, font=("Segoe UI", 10)).grid(
+            row=row, column=0, sticky="w", pady=px(5), padx=(0, px(14)))
+
     def _build(self) -> None:
         self.root.title("Pro Screen Recorder")
         self.root.resizable(False, False)
-        
-        style = ttk.Style()
-        style.theme_use("clam")
-        
-        main_frame = ttk.Frame(self.root, padding=15)
-        main_frame.grid(row=0, column=0, sticky="nsew")
+        self._theme()
 
-        top_frame = ttk.Frame(main_frame)
-        top_frame.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 15))
-        
-        ttk.Button(top_frame, text="● Record", command=self.record).pack(side="left", padx=2, fill="x", expand=True)
-        ttk.Button(top_frame, text="✂ Snip", command=self.screenshot).pack(side="left", padx=2, fill="x", expand=True)
-        ttk.Button(top_frame, text="Compress", command=lambda: self.convert(lambda p: compress(p, self.size.get()))).pack(side="left", padx=2, fill="x", expand=True)
-        ttk.Button(top_frame, text="YouTube", command=lambda: self.convert(youtube_copy)).pack(side="left", padx=2, fill="x", expand=True)
+        main = tk.Frame(self.root, bg=BG, padx=px(16), pady=px(14))
+        main.grid(sticky="nsew")
 
-        def add_combo(parent, row, label, var, values):
-            ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=4)
-            box = ttk.Combobox(parent, textvariable=var, values=values, state="readonly", width=25)
-            box.grid(row=row, column=1, sticky="ew", pady=4)
-            return box
+        header = tk.Frame(main, bg=BG)
+        header.grid(row=0, column=0, columnspan=2, sticky="ew", padx=px(6))
+        tk.Label(header, text="Pro Screen Recorder", bg=BG, fg=TEXT,
+                 font=("Segoe UI Semibold", 18)).pack(side="left")
+        summary = tk.Label(header, bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="right")
+        summary.pack(side="right", padx=(px(20), 0))
 
-        capture_frame = ttk.LabelFrame(main_frame, text="Capture Settings", padding=10)
-        capture_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=5)
-        
+        actions = tk.Frame(main, bg=BG)
+        actions.grid(row=1, column=0, columnspan=2, pady=px(12))
+        for text, command, color in (
+            ("● Start recording", self.record, RED),
+            ("✂ Screenshot", self.screenshot, BLUE),
+            ("Compress video", lambda: self.convert(lambda p: compress(p, self.size.get())), LINE),
+            ("YouTube copy", lambda: self.convert(youtube_copy), LINE),
+        ):
+            PillButton(actions, text, command, color, width=168).pack(side="left", padx=px(5))
+
         self.mode = tk.StringVar(value="Full screen")
         self.window = tk.StringVar()
-        self.fps = tk.StringVar(value="60") # Default to 60 for smoother recording
-        
-        add_combo(capture_frame, 0, "Source:", self.mode, ["Full screen", "Region", "Window"])
-        win_combo = add_combo(capture_frame, 1, "Window:", self.window, [])
-        win_combo["postcommand"] = lambda: (setattr(self, 'windows', window_areas()), win_combo.config(values=list(self.windows)))
-        add_combo(capture_frame, 2, "Frame Rate:", self.fps, ["Auto", "30", "60", "120"])
-
-        quality_frame = ttk.LabelFrame(main_frame, text="Quality & Encoding", padding=10)
-        quality_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=5)
-        
-        self.quality = tk.StringVar(value="Sharp Text (CPU)") # Default to sharp text to prevent bleeding
+        self.fps = tk.StringVar(value="60")
+        self.quality = tk.StringVar(value="Sharp Text (CPU)")
         self.pixel_format = tk.StringVar(value="yuv444p (No Color Loss)")
         self.size = tk.StringVar(value="Small")
-        
-        add_combo(quality_frame, 0, "Preset:", self.quality, ["High Quality (GPU)", "Sharp Text (CPU)", "Lossless (CPU)"])
-        add_combo(quality_frame, 1, "Color Format:", self.pixel_format, ["yuv420p (Standard)", "yuv444p (No Color Loss)"])
-        add_combo(quality_frame, 2, "Compress Size:", self.size, list(SIZE_LEVELS))
-        
-        ttk.Label(quality_frame, text="💡 Tip: 'Sharp Text (CPU)' + 'yuv444p' ব্যবহার করুন কালার ব্লিডিং সম্পূর্ণ বন্ধ করতে।", 
-                  foreground="#4CAF50", font=("Segoe UI", 9)).grid(row=3, column=0, columnspan=2, sticky="w", pady=(5,0))
-
-        audio_frame = ttk.LabelFrame(main_frame, text="Audio Settings", padding=10)
-        audio_frame.grid(row=3, column=0, columnspan=2, sticky="ew", pady=5)
-        
-        self.system = tk.BooleanVar(value=True if pyaudio else False)
+        self.system = tk.BooleanVar(value=bool(pyaudio))
         self.mic = tk.BooleanVar(value=False)
-        
-        sys_chk = ttk.Checkbutton(audio_frame, text="System Sound (Loopback)", variable=self.system)
-        mic_chk = ttk.Checkbutton(audio_frame, text="Microphone", variable=self.mic)
-        
-        if not pyaudio:
-            sys_chk.configure(state="disabled")
-            mic_chk.configure(state="disabled")
-            
-        sys_chk.pack(side="left", padx=(0, 20))
-        mic_chk.pack(side="left")
-
-        adj_frame = ttk.LabelFrame(main_frame, text="Video Adjustments", padding=10)
-        adj_frame.grid(row=4, column=0, columnspan=2, sticky="ew", pady=5)
-        
         self.brightness = tk.IntVar(value=0)
         self.contrast = tk.IntVar(value=0)
-        
-        ttk.Label(adj_frame, text="Brightness").grid(row=0, column=0, sticky="w")
-        ttk.Scale(adj_frame, from_=-50, to=50, orient="horizontal", variable=self.brightness).grid(row=0, column=1, sticky="ew", padx=5)
-        
-        ttk.Label(adj_frame, text="Contrast").grid(row=1, column=0, sticky="w")
-        ttk.Scale(adj_frame, from_=-50, to=50, orient="horizontal", variable=self.contrast).grid(row=1, column=1, sticky="ew", padx=5)
 
-        ttk.Label(main_frame, textvariable=self.status, wraplength=400, foreground="gray").grid(
-            row=5, column=0, columnspan=2, sticky="w", pady=(15, 0))
+        def same(*names: str) -> dict[str, str]:
+            return {n: n for n in names}
+
+        capture = Card(main, "Capture")
+        pickers = (
+            ("Source", self.mode, same("Full screen", "Region", "Window")),
+            ("Frame rate", self.fps, same("Auto", "30", "60", "120")))
+        for row, (text, variable, options) in zip((1, 3), pickers):
+            self._label(capture, row, text)
+            Segmented(capture.body, variable, options, 250).grid(row=row, column=1, sticky="e")
+        self._label(capture, 2, "Window")
+        combo = ttk.Combobox(capture.body, textvariable=self.window, state="readonly", width=28)
+        combo.grid(row=2, column=1, sticky="ew")
+        combo["postcommand"] = lambda: (
+            setattr(self, "windows", window_areas()),
+            combo.config(values=list(self.windows)))
+
+        quality = Card(main, "Quality")
+        for row, (text, variable, options) in enumerate((
+            ("Preset", self.quality, {"High Quality (GPU)": "GPU",
+                                      "Sharp Text (CPU)": "Sharp text",
+                                      "Lossless (CPU)": "Lossless"}),
+            ("Color", self.pixel_format, {"yuv420p (Standard)": "Standard 4:2:0",
+                                          "yuv444p (No Color Loss)": "Full 4:4:4"}),
+            ("Compress to", self.size, same(*SIZE_LEVELS))), start=1):
+            self._label(quality, row, text)
+            Segmented(quality.body, variable, options, 250).grid(row=row, column=1, sticky="e")
+
+        audio = Card(main, "Audio")
+        for row, (text, variable) in enumerate(
+                (("System sound", self.system), ("Microphone", self.mic)), start=1):
+            self._label(audio, row, text)
+            Switch(audio.body, variable, bool(pyaudio)).grid(row=row, column=1, sticky="e", pady=px(3))
+
+        picture = Card(main, "Picture")
+        for row, (text, variable) in enumerate(
+                (("Brightness", self.brightness), ("Contrast", self.contrast)), start=1):
+            self._label(picture, row, text)
+            Slider(picture.body, variable).grid(row=row, column=1, sticky="e")
+
+        for card, row, column in ((capture, 2, 0), (quality, 2, 1), (audio, 3, 0), (picture, 3, 1)):
+            card.fit()
+            card.grid(row=row, column=column, sticky="nsew", padx=px(5), pady=px(5))
+
+        def summarize(*_: object) -> None:
+            summary["text"] = (f"{self.mode.get()}, {self.fps.get()} fps, {self.quality.get()}\n"
+                               "Ctrl+Alt+R record, P pause, S screenshot")
+
+        for variable in (self.mode, self.fps, self.quality):
+            variable.trace_add("write", summarize)
+        summarize()
+
+        tk.Label(main, textvariable=self.status, bg=BG, fg=MUTED, wraplength=px(680),
+                 justify="left", font=("Segoe UI", 9)).grid(
+            row=4, column=0, columnspan=2, sticky="w", padx=px(6), pady=(px(8), 0))
 
     def _with_area(self, then: Callable[[Area], None]) -> None:
         try:
@@ -688,6 +956,14 @@ class App:
             self.status.set(result.stderr[-300:])
         else:
             copy_image(path)
+            small = path.with_suffix(".webp")
+            packed = run_ffmpeg(["-i", str(path), "-c:v", "libwebp", "-lossless", "1",
+                                 "-compression_level", "6", "-pix_fmt", "bgra", str(small)])
+            if packed.returncode == 0 and small.stat().st_size < path.stat().st_size:
+                path.unlink()
+                path = small
+            else:
+                small.unlink(missing_ok=True)
             self.status.set(f"Saved and copied: {path}")
         if not self.cfg:
             self.root.deiconify()
@@ -717,9 +993,8 @@ class App:
         if self.cfg:
             running = self.segment is not None
             total = self.elapsed + (time.monotonic() - self.resumed if running else 0)
-            self.bar.clock["text"] = "{:02}:{:02}".format(*divmod(int(total), 60))
-            blink = running and int(time.monotonic() * 2) % 2
-            self.bar.dot["fg"] = "#202020" if blink else ("#ff3b30" if running else "#ffcc00")
+            size = sum(f.stat().st_size for f in self.folder.rglob("*.mkv") if f.exists())
+            self.bar.refresh(int(total), running, size)
             if running and self.segment.process.poll() is not None:
                 self.stop()
         self.root.after(100, self._poll)
