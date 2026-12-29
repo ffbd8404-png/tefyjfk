@@ -8,6 +8,7 @@ Keys:  Ctrl+Alt+R start/stop, Ctrl+Alt+P pause/resume, Ctrl+Alt+S screenshot
 from __future__ import annotations
 
 import ctypes
+import os
 import queue
 import shutil
 import subprocess
@@ -37,6 +38,12 @@ HARDWARE_QUALITY = {
 }
 SOFTWARE_QUALITY = ["-preset", "veryfast", "-crf", "18"]
 SHARP_QUALITY = ["-preset", "ultrafast", "-crf", "14"]
+# CRF (higher = smaller), frame-rate cap (0 = keep source), voice bitrate
+SIZE_LEVELS = {
+    "Balanced": (40, 0, "32k"),
+    "Small": (50, 0, "32k"),
+    "Tiny": (55, 15, "24k"),
+}
 BT709 = [
     "-colorspace", "bt709", "-color_primaries", "bt709",
     "-color_trc", "bt709", "-color_range", "tv",
@@ -82,6 +89,25 @@ def pick_encoder() -> str:
         if run_ffmpeg(probe).returncode == 0:
             return name
     return "libx264"
+
+
+def auto_profile(encoder: str, width: int, height: int) -> tuple[int, int]:
+    """Return (fps, max_height) from a 90-frame encode test on this machine.
+
+    speed = 90 / seconds. speed >= 150 -> 60 FPS; >= 45 -> 30 FPS;
+    slower -> 30 FPS scaled down to 720 lines.
+    """
+    started = time.monotonic()
+    result = run_ffmpeg([
+        "-f", "lavfi", "-i", f"testsrc2=s={width}x{height}:r=60", "-frames:v", "90",
+        "-pix_fmt", "yuv420p" if encoder == "libx264" else "nv12", "-c:v", encoder,
+        *HARDWARE_QUALITY.get(encoder, SOFTWARE_QUALITY), "-f", "null", "-"])
+    speed = 90 / (time.monotonic() - started)
+    if result.returncode == 0 and speed >= 150:
+        return 60, height
+    if result.returncode == 0 and speed >= 45:
+        return 30, height
+    return 30, min(height, 720)
 
 
 def ddagrab_works() -> bool:
@@ -190,6 +216,7 @@ class Settings:
     system: bool
     mic: bool
     sharp: bool
+    max_height: int
 
 
 class Segment:
@@ -206,11 +233,13 @@ class Segment:
         encoder = "libx264" if cfg.sharp else cfg.encoder
         quality = (SHARP_QUALITY if cfg.sharp
                    else HARDWARE_QUALITY.get(encoder, SOFTWARE_QUALITY))
+        filters = video_filter(encoder, cfg.brightness, cfg.contrast, cfg.sharp)
+        if cfg.area.h > cfg.max_height:
+            filters = f"scale=-2:{cfg.max_height}:flags=lanczos,{filters}"
         command = [
             ffmpeg_path(), "-hide_banner", "-loglevel", "error", "-y",
             "-progress", "pipe:1", "-stats_period", "0.1", "-nostats",
-            *source_args(cfg.area, cfg.fps, cfg.use_dda), "-vf",
-            video_filter(encoder, cfg.brightness, cfg.contrast, cfg.sharp),
+            *source_args(cfg.area, cfg.fps, cfg.use_dda), "-vf", filters,
             "-c:v", encoder, *quality, "-g", str(cfg.fps * 2), *BT709,
             str(self.video),
         ]
@@ -289,17 +318,21 @@ def copy_image(path: Path) -> None:
         creationflags=NO_WINDOW, check=False)
 
 
-def compress(source: Path) -> Path:
-    target = source.with_name(f"{source.stem}_small.mp4")
+def compress(source: Path, level: str) -> Path:
+    crf, fps_cap, audio_rate = SIZE_LEVELS[level]
+    target = source.with_name(f"{source.stem}_{level.lower()}.mp4")
+    preset = "6" if (os.cpu_count() or 1) >= 8 else "8"
     codecs = (
-        ["-c:v", "libsvtav1", "-preset", "6", "-crf", "40",
+        ["-c:v", "libsvtav1", "-preset", preset, "-crf", str(crf),
          "-svtav1-params", "scm=1"],
-        ["-c:v", "libx265", "-preset", "medium", "-crf", "30", "-tag:v", "hvc1"],
+        ["-c:v", "libx265", "-preset", "medium", "-crf", str(crf - 12),
+         "-tag:v", "hvc1"],
     )
+    rate = ["-vf", f"fps={fps_cap}"] if fps_cap else []
     for codec in codecs:
-        result = run_ffmpeg(["-i", str(source), *codec, "-pix_fmt", "yuv420p",
-                             "-g", "300", "-c:a", "libopus", "-b:a", "48k",
-                             str(target)])
+        result = run_ffmpeg([
+            "-i", str(source), *rate, *codec, "-pix_fmt", "yuv420p", "-g", "300",
+            "-c:a", "libopus", "-b:a", audio_rate, "-ac", "1", str(target)])
         if result.returncode == 0:
             return target
     raise RuntimeError(result.stderr[-1500:])
@@ -354,6 +387,7 @@ class App:
         self.root = root
         self.screen = (root.winfo_screenwidth(), root.winfo_screenheight())
         self.encoder = pick_encoder()
+        self.auto_fps, self.max_height = auto_profile(self.encoder, *self.screen)
         self.use_dda = ddagrab_works()
         self.cfg: Settings | None = None
         self.segment: Segment | None = None
@@ -369,12 +403,14 @@ class App:
         self.mode = tk.StringVar(value="Full screen")
         self.window = tk.StringVar()
         self.quality = tk.StringVar(value="Light (GPU)")
-        self.fps = tk.IntVar(value=30)
+        self.fps = tk.StringVar(value="Auto")
+        self.size = tk.StringVar(value="Small")
         self.brightness = tk.IntVar(value=0)
         self.contrast = tk.IntVar(value=0)
         self.system = tk.BooleanVar(value=pyaudio is not None)
         self.mic = tk.BooleanVar(value=pyaudio is not None)
-        self.status = tk.StringVar(value=f"Ready | {self.encoder}")
+        self.status = tk.StringVar(value=f"Ready | {self.encoder} | Auto: {self.auto_fps} FPS, "
+                  f"{self.max_height}p")
         self._build()
         threading.Thread(target=self._hotkeys, daemon=True).start()
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -389,7 +425,8 @@ class App:
         top.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
         for text, command in (("● Record", self.record),
                               ("✂ Snip", self.screenshot),
-                              ("Compress…", lambda: self.convert(compress)),
+                              ("Compress…", lambda: self.convert(
+                                  lambda p: compress(p, self.size.get()))),
                               ("YouTube…", lambda: self.convert(youtube_copy))):
             ttk.Button(top, text=text, command=command).pack(side="left", padx=2)
 
@@ -409,7 +446,7 @@ class App:
 
         windows["postcommand"] = refresh
         combo(3, "Quality", self.quality, ["Light (GPU)", "Sharp text (CPU)"])
-        combo(4, "FPS", self.fps, [30, 60])
+        combo(4, "FPS", self.fps, ["Auto", 30, 60])
         for row, (label, var) in enumerate(
                 [("Brightness", self.brightness), ("Contrast", self.contrast)], 5):
             ttk.Label(f, text=label).grid(row=row, column=0, sticky="w")
@@ -417,12 +454,13 @@ class App:
                 row=row, column=1, sticky="ew")
         audio = ttk.Frame(f)
         audio.grid(row=7, column=1, sticky="w")
+        combo(8, "Compress size", self.size, list(SIZE_LEVELS))
         for text, var in (("System sound", self.system), ("Mic", self.mic)):
             ttk.Checkbutton(audio, text=text, variable=var,
                             state="normal" if pyaudio else "disabled").pack(
                 side="left", padx=(0, 10))
         ttk.Label(f, textvariable=self.status, wraplength=380).grid(
-            row=8, column=0, columnspan=2, sticky="w", pady=(8, 0))
+            row=9, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
     def _with_area(self, then: Callable[[Area], None]) -> None:
         try:
@@ -484,10 +522,12 @@ class App:
             self._with_area(self._begin)
 
     def _begin(self, area: Area) -> None:
+        chosen = self.fps.get()
         self.cfg = Settings(
-            area, self.fps.get(), self.encoder, self.use_dda,
+            area, self.auto_fps if chosen == "Auto" else int(chosen), self.encoder, self.use_dda,
             self.brightness.get(), self.contrast.get(), self.system.get(),
-            self.mic.get(), self.quality.get().startswith("Sharp"))
+            self.mic.get(), self.quality.get().startswith("Sharp"),
+            self.max_height if chosen == "Auto" else area.h)
         self.folder = Path(tempfile.mkdtemp(prefix="rec_"))
         self.parts, self.elapsed = [], 0.0
         self.root.withdraw()
