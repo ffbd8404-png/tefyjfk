@@ -2,7 +2,7 @@
 
 Needs: FFmpeg 6+ (winget install Gyan.FFmpeg), pip install pyaudiowpatch
 Run:   python recorder.py
-Keys:  Ctrl+Alt+R start/stop, Ctrl+Alt+S screenshot
+Keys:  Ctrl+Alt+R start/stop, Ctrl+Alt+P pause/resume, Ctrl+Alt+S screenshot
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import ctypes
 import queue
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -30,11 +31,12 @@ except ImportError:
 OUT_DIR = Path.home() / "Videos" / "Recordings"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HARDWARE_QUALITY = {
-    "h264_nvenc": ["-preset", "p5", "-rc", "vbr", "-cq", "19", "-b:v", "0"],
-    "h264_qsv": ["-global_quality", "19"],
-    "h264_amf": ["-rc", "cqp", "-qp_i", "19", "-qp_p", "19"],
+    "h264_nvenc": ["-preset", "p5", "-rc", "vbr", "-cq", "16", "-b:v", "0"],
+    "h264_qsv": ["-global_quality", "16"],
+    "h264_amf": ["-rc", "cqp", "-qp_i", "16", "-qp_p", "16"],
 }
 SOFTWARE_QUALITY = ["-preset", "veryfast", "-crf", "18"]
+SHARP_QUALITY = ["-preset", "ultrafast", "-crf", "14"]
 BT709 = [
     "-colorspace", "bt709", "-color_primaries", "bt709",
     "-color_trc", "bt709", "-color_range", "tv",
@@ -59,7 +61,7 @@ class Area:
 
 
 def ffmpeg_path() -> str:
-    local = Path(__file__).with_name("ffmpeg.exe")
+    local = Path(sys.argv[0]).resolve().with_name("ffmpeg.exe")
     found = str(local) if local.exists() else shutil.which("ffmpeg")
     if not found:
         raise FileNotFoundError("FFmpeg not found. Run: winget install Gyan.FFmpeg")
@@ -98,12 +100,16 @@ def source_args(area: Area, fps: int, use_dda: bool) -> list[str]:
             "-i", "desktop"]
 
 
-def video_filter(encoder: str, brightness: int, contrast: int) -> str:
+def video_filter(
+    encoder: str, brightness: int, contrast: int, sharp: bool = False
+) -> str:
     """brightness: -50..50 -> eq -0.25..0.25; contrast: -50..50 -> eq 0.5..1.5."""
-    steps = ["scale=out_color_matrix=bt709:out_range=tv", "format=yuv420p"]
+    pixels = "yuv444p" if sharp else "yuv420p"
+    steps = ["scale=out_color_matrix=bt709:out_range=tv"
+             ":flags=accurate_rnd+full_chroma_int", f"format={pixels}"]
     if brightness or contrast:
         steps.append(f"eq=brightness={brightness / 200}:contrast={1 + contrast / 100}")
-    if encoder != "libx264":
+    if encoder != "libx264" and not sharp:
         steps.append("format=nv12")
     return ",".join(steps)
 
@@ -173,28 +179,45 @@ class Audio:
         self.engine.terminate()
 
 
-class Recording:
-    def __init__(self, area: Area, fps: int, encoder: str, use_dda: bool,
-                 brightness: int, contrast: int, system: bool, mic: bool) -> None:
-        OUT_DIR.mkdir(parents=True, exist_ok=True)
-        self.output = OUT_DIR / f"rec_{time.strftime('%Y%m%d_%H%M%S')}.mkv"
-        self.temp = Path(tempfile.mkdtemp(prefix="rec_"))
-        self.video = self.temp / "video.mkv"
-        self.log = (self.temp / "ffmpeg.log").open("w", encoding="utf-8")
+@dataclass(frozen=True)
+class Settings:
+    area: Area
+    fps: int
+    encoder: str
+    use_dda: bool
+    brightness: int
+    contrast: int
+    system: bool
+    mic: bool
+    sharp: bool
+
+
+class Segment:
+    """One uninterrupted take; pausing closes it and resuming opens the next."""
+
+    def __init__(self, cfg: Settings, folder: Path) -> None:
+        folder.mkdir()
+        self.output = folder / "segment.mkv"
+        self.video = folder / "video.mkv"
+        self.errors = folder / "ffmpeg.log"
         self.video_started: float | None = None
-        self.audio = Audio(self.temp, system, mic) if system or mic else None
-        quality = HARDWARE_QUALITY.get(encoder, SOFTWARE_QUALITY)
+        self.audio = (Audio(folder, cfg.system, cfg.mic)
+                      if cfg.system or cfg.mic else None)
+        encoder = "libx264" if cfg.sharp else cfg.encoder
+        quality = (SHARP_QUALITY if cfg.sharp
+                   else HARDWARE_QUALITY.get(encoder, SOFTWARE_QUALITY))
         command = [
             ffmpeg_path(), "-hide_banner", "-loglevel", "error", "-y",
             "-progress", "pipe:1", "-stats_period", "0.1", "-nostats",
-            *source_args(area, fps, use_dda),
-            "-vf", video_filter(encoder, brightness, contrast),
-            "-c:v", encoder, *quality, "-g", str(fps * 2), *BT709, str(self.video),
+            *source_args(cfg.area, cfg.fps, cfg.use_dda), "-vf",
+            video_filter(encoder, cfg.brightness, cfg.contrast, cfg.sharp),
+            "-c:v", encoder, *quality, "-g", str(cfg.fps * 2), *BT709,
+            str(self.video),
         ]
-        self.process = subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
-            text=True, creationflags=NO_WINDOW,
-        )
+        with self.errors.open("w") as log:
+            self.process = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=log, text=True, creationflags=NO_WINDOW)
         threading.Thread(target=self._watch, daemon=True).start()
 
     def _watch(self) -> None:
@@ -208,34 +231,62 @@ class Recording:
         if self.process.poll() is None:
             self.process.stdin.write("q")
             self.process.stdin.close()
-            self.process.wait(timeout=60)
+        self.process.wait(timeout=60)
         if self.audio:
             self.audio.close()
-        self.log.close()
         if not self.video.exists() or self.video.stat().st_size == 0:
-            error = (self.temp / "ffmpeg.log").read_text(encoding="utf-8")
-            raise RuntimeError(f"Recording failed:\n{error[-1500:]}")
-        self._mux()
-        shutil.rmtree(self.temp, ignore_errors=True)
-        return self.output
-
-    def _mux(self) -> None:
+            raise RuntimeError(f"Recording failed:\n{self.errors.read_text()[-1500:]}")
         tracks = self.audio.tracks if self.audio else []
         if not tracks:
-            shutil.move(self.video, self.output)
-            return
+            return self.video
         args = ["-i", str(self.video)]
         for track in tracks:
             lead = max((self.video_started or track.started) - track.started, 0)
             args += ["-ss", f"{lead:.3f}", "-i", str(track.path)]
         inputs = "".join(f"[{i}:a]" for i in range(1, len(tracks) + 1))
         mix = f"{inputs}amix=inputs={len(tracks)}:duration=longest:normalize=0[a]"
-        args += ["-filter_complex", mix, "-map", "0:v", "-map", "[a]", "-c:v", "copy",
-                 "-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(self.output)]
-        result = run_ffmpeg(args)
+        result = run_ffmpeg([
+            *args, "-filter_complex", mix, "-map", "0:v", "-map", "[a]",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            "-shortest", str(self.output)])
         if result.returncode:
-            raise RuntimeError(
-                f"Audio merge failed. Raw files kept in {self.temp}\n{result.stderr}")
+            raise RuntimeError(f"Audio merge failed:\n{result.stderr[-1500:]}")
+        return self.output
+
+
+def join(parts: list[Path], folder: Path) -> Path:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    target = OUT_DIR / f"rec_{time.strftime('%Y%m%d_%H%M%S')}.mkv"
+    listing = folder / "parts.txt"
+    listing.write_text("".join(f"file '{p.as_posix()}'\n" for p in parts))
+    result = run_ffmpeg(["-f", "concat", "-safe", "0", "-i", str(listing),
+                         "-c", "copy", str(target)])
+    if result.returncode:
+        raise RuntimeError(f"Join failed. Parts kept in {folder}\n{result.stderr}")
+    shutil.rmtree(folder, ignore_errors=True)
+    return target
+
+
+def youtube_copy(source: Path) -> Path:
+    """2x nearest-neighbour upscale keeps coloured text crisp in 4:2:0."""
+    target = source.with_name(f"{source.stem}_youtube.mp4")
+    result = run_ffmpeg([
+        "-i", str(source), "-vf", "scale=iw*2:ih*2:flags=neighbor,format=yuv420p",
+        "-c:v", "libx264", *SOFTWARE_QUALITY, *BT709, "-c:a", "aac",
+        "-b:a", "192k", str(target)])
+    if result.returncode:
+        raise RuntimeError(result.stderr[-1500:])
+    return target
+
+
+def copy_image(path: Path) -> None:
+    quoted = str(path).replace("'", "''")
+    subprocess.run(
+        ["powershell", "-NoProfile", "-STA", "-Command",
+         "Add-Type -A System.Windows.Forms,System.Drawing;"
+         f"$i=[Drawing.Image]::FromFile('{quoted}');"
+         "[Windows.Forms.Clipboard]::SetImage($i);$i.Dispose()"],
+        creationflags=NO_WINDOW, check=False)
 
 
 def compress(source: Path) -> Path:
@@ -275,27 +326,55 @@ def window_areas() -> dict[str, Area]:
     return found
 
 
+class Bar(tk.Toplevel):
+    """Floating recording controls, hidden from the capture itself."""
+
+    def __init__(self, app: "App") -> None:
+        super().__init__(app.root, bg="#202020")
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        style = {"bg": "#202020", "fg": "white", "font": ("Segoe UI", 11)}
+        button = {**style, "bd": 0, "activebackground": "#404040", "padx": 10}
+        self.dot = tk.Label(self, text="●", **{**style, "fg": "#ff3b30"})
+        self.clock = tk.Label(self, text="00:00", width=7, **style)
+        self.pause = tk.Button(self, text="⏸ Pause", width=9,
+                               command=app.toggle_pause, **button)
+        stop = tk.Button(self, text="■ Stop", command=app.stop, **button)
+        for widget in (self.dot, self.clock, self.pause, stop):
+            widget.pack(side="left", padx=4, pady=6)
+        self.update_idletasks()
+        x = (self.winfo_screenwidth() - self.winfo_reqwidth()) // 2
+        self.geometry(f"+{x}+8")
+        hwnd = ctypes.windll.user32.GetAncestor(self.winfo_id(), 2)
+        ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x11)
+
+
 class App:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.screen = (root.winfo_screenwidth(), root.winfo_screenheight())
         self.encoder = pick_encoder()
         self.use_dda = ddagrab_works()
-        self.recording: Recording | None = None
-        self.busy = False
-        self.region: Area | None = None
+        self.cfg: Settings | None = None
+        self.segment: Segment | None = None
+        self.bar: Bar | None = None
+        self.folder = Path()
+        self.parts: list[Path] = []
+        self.elapsed = 0.0
+        self.resumed = 0.0
+        self.busy = self.selecting = False
         self.windows: dict[str, Area] = {}
         self.events: queue.Queue[Callable[[], None]] = queue.Queue()
 
         self.mode = tk.StringVar(value="Full screen")
         self.window = tk.StringVar()
-        self.fps = tk.IntVar(value=60)
+        self.quality = tk.StringVar(value="Light (GPU)")
+        self.fps = tk.IntVar(value=30)
         self.brightness = tk.IntVar(value=0)
         self.contrast = tk.IntVar(value=0)
         self.system = tk.BooleanVar(value=pyaudio is not None)
         self.mic = tk.BooleanVar(value=pyaudio is not None)
-        self.status = tk.StringVar(
-            value=f"Ready | {self.encoder} | {'ddagrab' if self.use_dda else 'gdigrab'}")
+        self.status = tk.StringVar(value=f"Ready | {self.encoder}")
         self._build()
         threading.Thread(target=self._hotkeys, daemon=True).start()
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -304,191 +383,248 @@ class App:
     def _build(self) -> None:
         self.root.title("Screen Recorder")
         self.root.resizable(False, False)
-        f = ttk.Frame(self.root, padding=14)
+        f = ttk.Frame(self.root, padding=12)
         f.grid()
+        top = ttk.Frame(f)
+        top.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        for text, command in (("● Record", self.record),
+                              ("✂ Snip", self.screenshot),
+                              ("Compress…", lambda: self.convert(compress)),
+                              ("YouTube…", lambda: self.convert(youtube_copy))):
+            ttk.Button(top, text=text, command=command).pack(side="left", padx=2)
 
-        def row(n: int, label: str, widget: tk.Widget) -> None:
-            ttk.Label(f, text=label).grid(row=n, column=0, sticky="w", pady=3)
-            widget.grid(row=n, column=1, sticky="ew", padx=(10, 0), pady=3)
+        def combo(row: int, label: str, var: tk.Variable, values: list) -> ttk.Combobox:
+            ttk.Label(f, text=label).grid(row=row, column=0, sticky="w", pady=2)
+            box = ttk.Combobox(f, textvariable=var, values=values,
+                               state="readonly", width=34)
+            box.grid(row=row, column=1, sticky="ew", pady=2)
+            return box
 
-        mode = ttk.Combobox(f, textvariable=self.mode, state="readonly",
-                            values=["Full screen", "Region", "Window"])
-        mode.bind("<<ComboboxSelected>>", lambda _: self._mode_changed())
-        row(0, "Capture", mode)
-        self.window_box = ttk.Combobox(
-            f, textvariable=self.window, state="disabled", width=36,
-            postcommand=self._refresh_windows)
-        row(1, "Window", self.window_box)
-        row(2, "FPS", ttk.Combobox(f, textvariable=self.fps, state="readonly",
-                                   values=[30, 60]))
-        for n, (label, var) in enumerate(
-                [("Brightness", self.brightness), ("Contrast", self.contrast)], 3):
-            row(n, label, tk.Scale(f, from_=-50, to=50, orient="horizontal",
-                                   variable=var))
+        combo(1, "Capture", self.mode, ["Full screen", "Region", "Window"])
+        windows = combo(2, "Window", self.window, [])
+
+        def refresh() -> None:
+            self.windows = window_areas()
+            windows["values"] = list(self.windows)
+
+        windows["postcommand"] = refresh
+        combo(3, "Quality", self.quality, ["Light (GPU)", "Sharp text (CPU)"])
+        combo(4, "FPS", self.fps, [30, 60])
+        for row, (label, var) in enumerate(
+                [("Brightness", self.brightness), ("Contrast", self.contrast)], 5):
+            ttk.Label(f, text=label).grid(row=row, column=0, sticky="w")
+            tk.Scale(f, from_=-50, to=50, orient="horizontal", variable=var).grid(
+                row=row, column=1, sticky="ew")
         audio = ttk.Frame(f)
-        state = "normal" if pyaudio else "disabled"
-        for text, var in (("System", self.system), ("Mic", self.mic)):
-            ttk.Checkbutton(audio, text=text, variable=var, state=state).pack(
+        audio.grid(row=7, column=1, sticky="w")
+        for text, var in (("System sound", self.system), ("Mic", self.mic)):
+            ttk.Checkbutton(audio, text=text, variable=var,
+                            state="normal" if pyaudio else "disabled").pack(
                 side="left", padx=(0, 10))
-        row(5, "Audio", audio)
-        self.record_button = ttk.Button(f, text="● Record", command=self.toggle)
-        self.record_button.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(10, 3))
-        ttk.Button(f, text="Screenshot", command=self.screenshot).grid(
-            row=7, column=0, sticky="ew")
-        ttk.Button(f, text="Compress video…", command=self.compress_file).grid(
-            row=7, column=1, sticky="ew", padx=(10, 0))
-        ttk.Label(f, textvariable=self.status, wraplength=340).grid(
-            row=8, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        ttk.Label(f, textvariable=self.status, wraplength=380).grid(
+            row=8, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
-    def _refresh_windows(self) -> None:
-        self.windows = window_areas()
-        self.window_box["values"] = list(self.windows)
+    def _with_area(self, then: Callable[[Area], None]) -> None:
+        try:
+            if self.mode.get() == "Region":
+                self._select_region(then)
+                return
+            area = Area(0, 0, *self.screen)
+            if self.mode.get() == "Window":
+                area = window_areas().get(self.window.get())
+                if not area:
+                    raise ValueError("Select an open window first.")
+            then(area.clipped(*self.screen))
+        except ValueError as error:
+            self.root.deiconify()
+            messagebox.showerror("Screen Recorder", str(error))
 
-    def _mode_changed(self) -> None:
-        mode = self.mode.get()
-        self.window_box["state"] = "readonly" if mode == "Window" else "disabled"
-        if mode == "Region":
-            self._select_region()
-
-    def _select_region(self) -> None:
+    def _select_region(self, then: Callable[[Area], None]) -> None:
+        self.selecting = True
+        self.root.withdraw()
         overlay = tk.Toplevel(self.root)
         overlay.overrideredirect(True)
         overlay.geometry(f"{self.screen[0]}x{self.screen[1]}+0+0")
-        overlay.attributes("-alpha", 0.3, "-topmost", True)
+        overlay.attributes("-alpha", 0.35, "-topmost", True)
         canvas = tk.Canvas(overlay, cursor="crosshair", bg="black",
                            highlightthickness=0)
         canvas.pack(fill="both", expand=True)
+        canvas.create_text(self.screen[0] // 2, 30, fill="white",
+                           text="Drag to select an area (Esc to cancel)")
         start = [0, 0]
 
         def press(e: tk.Event) -> None:
             start[:] = e.x, e.y
-            canvas.create_rectangle(e.x, e.y, e.x, e.y, outline="red", width=2,
-                                    tags="box")
+            canvas.create_rectangle(e.x, e.y, e.x, e.y, outline="white",
+                                    width=2, tags="box")
 
-        def release(e: tk.Event) -> None:
-            x, y = start
-            self.region = Area(min(x, e.x), min(y, e.y), abs(e.x - x), abs(e.y - y))
-            self.status.set(f"Region: {self.region.w}x{self.region.h}")
+        def finish(area: Area | None) -> None:
             overlay.destroy()
+            self.root.update()
+            self.selecting = False
+            if area is None:
+                self.root.deiconify()
+                return
+            try:
+                then(area.clipped(*self.screen))
+            except ValueError as error:
+                self.root.deiconify()
+                messagebox.showerror("Screen Recorder", str(error))
 
         canvas.bind("<ButtonPress-1>", press)
-        canvas.bind("<B1-Motion>",
-                    lambda e: canvas.coords("box", *start, e.x, e.y))
-        canvas.bind("<ButtonRelease-1>", release)
-        overlay.bind("<Escape>", lambda _: overlay.destroy())
+        canvas.bind("<B1-Motion>", lambda e: canvas.coords("box", *start, e.x, e.y))
+        canvas.bind("<ButtonRelease-1>", lambda e: finish(Area(
+            min(start[0], e.x), min(start[1], e.y),
+            abs(e.x - start[0]), abs(e.y - start[1]))))
+        overlay.bind("<Escape>", lambda _: finish(None))
         overlay.focus_force()
 
-    def _area(self) -> Area:
-        if self.mode.get() == "Region":
-            if not self.region:
-                raise ValueError("Select a region first.")
-            return self.region.clipped(*self.screen)
-        if self.mode.get() == "Window":
-            area = window_areas().get(self.window.get())
-            if not area:
-                raise ValueError("Select an open window first.")
-            return area.clipped(*self.screen)
-        return Area(0, 0, *self.screen).clipped(*self.screen)
+    def record(self) -> None:
+        if not (self.busy or self.selecting or self.cfg):
+            self._with_area(self._begin)
+
+    def _begin(self, area: Area) -> None:
+        self.cfg = Settings(
+            area, self.fps.get(), self.encoder, self.use_dda,
+            self.brightness.get(), self.contrast.get(), self.system.get(),
+            self.mic.get(), self.quality.get().startswith("Sharp"))
+        self.folder = Path(tempfile.mkdtemp(prefix="rec_"))
+        self.parts, self.elapsed = [], 0.0
+        self.root.withdraw()
+        self.bar = Bar(self)
+        self._start_segment()
+
+    def _start_segment(self) -> None:
+        try:
+            self.segment = Segment(self.cfg, self.folder / str(len(self.parts)))
+        except (OSError, LookupError) as error:
+            messagebox.showerror("Cannot record", str(error))
+            self.stop()
+            return
+        self.resumed = time.monotonic()
+        self.bar.pause["text"] = "⏸ Pause"
+
+    def _end_segment(self, then: Callable[[], None]) -> None:
+        segment, self.segment = self.segment, None
+        self.elapsed += time.monotonic() - self.resumed
+        self._background("Saving…", segment.stop,
+                         lambda path: (self.parts.append(path), then()), then)
+
+    def toggle_pause(self) -> None:
+        if not self.cfg or self.busy:
+            return
+        if self.segment:
+            self.bar.pause["text"] = "▶ Resume"
+            self._end_segment(lambda: None)
+        else:
+            self._start_segment()
+
+    def stop(self) -> None:
+        if not self.cfg or self.busy:
+            return
+        if self.segment:
+            self._end_segment(self._finish)
+        else:
+            self._finish()
+
+    def _finish(self) -> None:
+        self.cfg = None
+        self.bar.destroy()
+        self.root.deiconify()
+        if not self.parts:
+            return
+        parts, folder = list(self.parts), self.folder
+        self._background("Joining…", lambda: join(parts, folder),
+                         lambda path: self.status.set(f"Saved: {path}"))
 
     def toggle(self) -> None:
-        if self.busy:
-            return
-        if self.recording:
-            self._stop()
-            return
-        try:
-            area = self._area()
-            self.root.iconify()
-            self.root.update()
-            time.sleep(0.3)
-            self.recording = Recording(
-                area, self.fps.get(), self.encoder, self.use_dda,
-                self.brightness.get(), self.contrast.get(),
-                self.system.get(), self.mic.get())
-        except (ValueError, OSError, LookupError) as error:
-            self.root.deiconify()
-            messagebox.showerror("Cannot record", str(error))
-            return
-        self.record_button["text"] = "■ Stop"
-        self.status.set("Recording… Ctrl+Alt+R to stop")
+        self.stop() if self.cfg else self.record()
 
-    def _stop(self) -> None:
-        recording, self.recording = self.recording, None
-        self.record_button["text"] = "● Record"
-        self.root.deiconify()
-        self._background("Saving…", recording.stop)
-
-    def _background(self, message: str, job: Callable[[], Path]) -> None:
+    def _background(self, message: str, job: Callable[[], Path],
+                    success: Callable[[Path], object],
+                    failure: Callable[[], None] = lambda: None) -> None:
         self.busy = True
         self.status.set(message)
 
-        def done(text: str) -> None:
+        def done(path: Path | None, error: str) -> None:
             self.busy = False
-            self.status.set(text)
+            if path:
+                success(path)
+            else:
+                self.root.deiconify()
+                messagebox.showerror("Screen Recorder", error)
+                failure()
 
         def work() -> None:
             try:
-                text = f"Saved: {job()}"
+                path, text = job(), ""
             except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
-                text = str(error)
-            self.events.put(lambda: done(text))
+                path, text = None, str(error)
+            self.events.put(lambda: done(path, text))
 
         threading.Thread(target=work).start()
 
     def screenshot(self) -> None:
-        if self.busy:
-            return
-        try:
-            area = self._area()
-        except ValueError as error:
-            messagebox.showerror("Screenshot", str(error))
-            return
-        was_visible = self.root.state() == "normal"
-        if was_visible:
-            self.root.iconify()
-            self.root.update()
-            time.sleep(0.3)
+        if not (self.busy or self.selecting):
+            self._with_area(self._capture)
+
+    def _capture(self, area: Area) -> None:
+        self.root.withdraw()
+        self.root.update()
+        time.sleep(0.3)
         OUT_DIR.mkdir(parents=True, exist_ok=True)
         path = OUT_DIR / f"shot_{time.strftime('%Y%m%d_%H%M%S')}.png"
         result = run_ffmpeg([*source_args(area, 30, self.use_dda),
                              "-frames:v", "1", str(path)])
-        if was_visible:
+        if result.returncode:
+            self.status.set(result.stderr[-300:])
+        else:
+            copy_image(path)
+            self.status.set(f"Saved and copied: {path}")
+        if not self.cfg:
             self.root.deiconify()
-        self.status.set(result.stderr[-300:] if result.returncode else f"Saved: {path}")
 
-    def compress_file(self) -> None:
-        if self.busy or self.recording:
+    def convert(self, job: Callable[[Path], Path]) -> None:
+        if self.busy or self.cfg:
             return
         name = filedialog.askopenfilename(
             initialdir=OUT_DIR, filetypes=[("Video", "*.mkv *.mp4")])
         if name:
-            self._background("Compressing… this can take a while",
-                             lambda: compress(Path(name)))
+            self._background("Converting… this can take a while",
+                             lambda: job(Path(name)),
+                             lambda path: self.status.set(f"Saved: {path}"))
 
     def _hotkeys(self) -> None:
         user32 = ctypes.windll.user32
-        actions = {1: self.toggle, 2: self.screenshot}
+        actions = {"R": self.toggle, "P": self.toggle_pause, "S": self.screenshot}
         ctrl_alt_norepeat = 0x0002 | 0x0001 | 0x4000
-        for key_id, key in ((1, "R"), (2, "S")):
-            if not user32.RegisterHotKey(None, key_id, ctrl_alt_norepeat, ord(key)):
+        for key in actions:
+            if not user32.RegisterHotKey(None, ord(key), ctrl_alt_norepeat, ord(key)):
                 self.events.put(lambda k=key: self.status.set(
                     f"Ctrl+Alt+{k} is used by another app"))
         message = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
             if message.message == 0x0312:
-                self.events.put(actions[message.wParam])
+                self.events.put(actions[chr(message.wParam)])
 
     def _poll(self) -> None:
         while not self.events.empty():
             self.events.get()()
-        if self.recording and self.recording.process.poll() is not None:
-            self._stop()
+        if self.cfg:
+            running = self.segment is not None
+            total = self.elapsed + (time.monotonic() - self.resumed if running else 0)
+            self.bar.clock["text"] = "{:02}:{:02}".format(*divmod(int(total), 60))
+            blink = running and int(time.monotonic() * 2) % 2
+            self.bar.dot["fg"] = "#202020" if blink else (
+                "#ff3b30" if running else "#ffcc00")
+            if running and self.segment.process.poll() is not None:
+                self.stop()
         self.root.after(100, self._poll)
 
     def close(self) -> None:
-        if self.recording:
-            self._stop()
-        if self.busy:
+        if self.cfg:
+            self.stop()
+        if self.busy or self.cfg:
             self.root.after(500, self.close)
         else:
             self.root.destroy()
