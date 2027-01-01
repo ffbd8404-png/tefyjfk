@@ -36,14 +36,19 @@ const btnShots = el<HTMLButtonElement>("btn-shots");
 
 const clockEl = el("clock");
 const mbEl = el("mb");
+const barFpsEl = el("bar-fps");
+const barSysEl = el("bar-sys");
 const dotEl = el("dot");
 const pauseBtn = el<HTMLButtonElement>("pause");
+const hideBarBtn = el<HTMLButtonElement>("hide-bar");
 const stopBtn = el<HTMLButtonElement>("stop");
 
 let activeMs = 0;
 let lastTick = 0;
 let timer: number | undefined;
+let telemetryTimer: number | undefined;
 let paused = false;
+let targetFpsNum = 60;
 let hasFfmpeg = false;
 let availableMics: string[] = [];
 
@@ -456,12 +461,27 @@ async function tick(): Promise<void> {
   lastTick = now;
   clockEl.textContent = formatTime(activeMs);
   try {
-    const bytes = await invoke<number>("recording_stats");
+    const [bytes, frames] = await invoke<[number, number]>("recording_stats");
     mbEl.textContent = `${(bytes / 1_048_576).toFixed(1)} MB`;
+    const secs = Math.max(activeMs / 1000, 0.5);
+    barFpsEl.textContent = frames > 0 ? `${(frames / secs).toFixed(1)}/${targetFpsNum} fps` : `${targetFpsNum} fps`;
   } catch {
     // ignore
   }
 }
+
+async function pollTelemetry(): Promise<void> {
+  try {
+    const [cpu, temp] = await invoke<[number | null, number | null]>("get_telemetry");
+    const c = cpu !== null ? `${cpu}%` : "--%";
+    const t = temp !== null ? `${temp}°C` : "--°C";
+    barSysEl.textContent = `CPU ${c} · ${t}`;
+  } catch {
+    // ignore
+  }
+}
+
+hideBarBtn.onclick = () => void invoke("hide_bar");
 
 btnRecord.onclick = async () => {
   btnRecord.disabled = true;
@@ -471,6 +491,7 @@ btnRecord.onclick = async () => {
       : (selDisplay.value || "monitor:0");
     const region = state.source === "region" ? state.region : null;
     const fpsNum = state.fps === "auto" ? 30 : Number(state.fps);
+    targetFpsNum = fpsNum;
     const mic = state.micAudio ? (selMic.value || null) : null;
 
     const [path, canPause] = await invoke<[string, boolean]>("start", {
@@ -491,7 +512,11 @@ btnRecord.onclick = async () => {
     dotEl.classList.remove("paused");
     clockEl.textContent = "00:00";
     mbEl.textContent = "0.0 MB";
+    barFpsEl.textContent = `${fpsNum} fps`;
+    barSysEl.textContent = "CPU --% · --°C";
     timer = window.setInterval(() => void tick(), 500);
+    void pollTelemetry();
+    telemetryTimer = window.setInterval(() => void pollTelemetry(), 2500);
     document.body.classList.add("recording");
     statusEl.textContent = `Recording to ${path}`;
   } catch (e) {
@@ -518,6 +543,10 @@ stopBtn.onclick = async () => {
     if (timer !== undefined) {
       window.clearInterval(timer);
       timer = undefined;
+    }
+    if (telemetryTimer !== undefined) {
+      window.clearInterval(telemetryTimer);
+      telemetryTimer = undefined;
     }
     const [path, frames] = await invoke<[string, number]>("stop");
     document.body.classList.remove("recording");

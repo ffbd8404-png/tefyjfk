@@ -42,7 +42,7 @@ fn set_window_mode(app: tauri::AppHandle, mode: String) {
             "bar" => {
                 let _ = win.set_always_on_top(true);
                 let _ = win.set_content_protected(true);
-                let _ = win.set_size(LogicalSize::new(420.0, 76.0));
+                let _ = win.set_size(LogicalSize::new(600.0, 74.0));
             }
             "viewer" => {
                 let _ = win.set_always_on_top(false);
@@ -102,13 +102,44 @@ fn start(
 }
 
 #[tauri::command]
-fn recording_stats(session: State<Session>) -> u64 {
+fn recording_stats(session: State<Session>) -> (u64, u64) {
     session
         .0
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|r| r.file_size()))
-        .unwrap_or(0)
+        .and_then(|g| g.as_ref().map(|r| (r.file_size(), r.frame_count())))
+        .unwrap_or((0, 0))
+}
+
+#[tauri::command]
+fn hide_bar(app: tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.minimize();
+    }
+}
+
+#[tauri::command]
+fn get_telemetry() -> (Option<u32>, Option<i32>) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile", "-Command",
+            "$c=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; \
+             $t=$null; try { $z=Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -EA Stop | Select -First 1; \
+             if($z){$t=[math]::Round(($z.CurrentTemperature-2732)/10)} } catch {}; \
+             Write-Output \"$([int]$c)|$t\""
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let Ok(output) = out else {
+        return (None, None);
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut parts = text.trim().split('|');
+    let cpu = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
+    let temp = parts.next().and_then(|s| s.trim().parse::<i32>().ok());
+    (cpu, temp)
 }
 
 #[tauri::command]
@@ -206,6 +237,8 @@ fn main() {
             preview_screen,
             start,
             recording_stats,
+            hide_bar,
+            get_telemetry,
             set_paused,
             stop,
             take_screenshot,

@@ -549,6 +549,13 @@ impl Recording {
         std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
     }
 
+    pub fn frame_count(&self) -> u64 {
+        match &self.backend {
+            Backend::Wgc { frames, .. } => frames.load(Ordering::Relaxed),
+            Backend::Ffmpeg { .. } => 0,
+        }
+    }
+
     pub fn stop(self) -> Result<u64, String> {
         match self.backend {
             Backend::Wgc { control, frames, .. } => {

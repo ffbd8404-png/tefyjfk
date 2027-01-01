@@ -145,12 +145,15 @@
   </div>
 </div>
 
-<div class="bar">
+<div class="bar" data-tauri-drag-region>
   <span id="dot" class="dot"></span>
   <span id="clock">00:00</span>
   <span id="mb">0.0 MB</span>
-  <button id="pause" class="pill pill-amber" style="padding:7px 14px">Pause</button>
-  <button id="stop" class="pill pill-red" style="padding:7px 14px">Stop</button>
+  <span id="bar-fps" style="color:#30d158;font-size:12px;font-variant-numeric:tabular-nums">-- fps</span>
+  <span id="bar-sys" style="color:#98a0b3;font-size:11.5px;font-variant-numeric:tabular-nums">CPU --% · --°C</span>
+  <button id="pause" class="pill pill-amber" style="padding:6px 12px;font-size:12px">Pause</button>
+  <button id="hide-bar" class="pill" style="padding:6px 10px;font-size:12px" title="Hide bar (restore from taskbar)">Hide</button>
+  <button id="stop" class="pill pill-red" style="padding:6px 12px;font-size:12px">Stop</button>
 </div>
 
 <div class="picker">
