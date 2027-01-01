@@ -395,6 +395,7 @@ async function openExport(kind: "trim" | "compress" | "youtube"): Promise<void> 
       ? `Compress video (${state.compress})`
       : `YouTube copy (${state.yt === "2160" ? "4K" : "1440p"})`;
   el("trim-fields").style.display = kind === "trim" ? "flex" : "none";
+  el("yt-seo-fields").style.display = kind === "youtube" ? "block" : "none";
   el("exp-note").textContent = "";
   const listEl = el("exp-list");
   listEl.innerHTML = "";
@@ -436,7 +437,14 @@ el("exp-run").onclick = async () => {
     } else if (expKind === "compress") {
       out = await invoke<string>("run_compress", { path: expSelectedPath, level: state.compress });
     } else {
-      out = await invoke<string>("run_youtube", { path: expSelectedPath, height: Number(state.yt) });
+      const seoTitle = el<HTMLInputElement>("yt-title").value;
+      const seoTags = el<HTMLInputElement>("yt-tags").value;
+      out = await invoke<string>("run_youtube", {
+        path: expSelectedPath,
+        height: Number(state.yt),
+        seoTitle: seoTitle || null,
+        seoTags: seoTags || null,
+      });
     }
     el("exp-note").textContent = `Done! Saved: ${out}`;
   } catch (e) {

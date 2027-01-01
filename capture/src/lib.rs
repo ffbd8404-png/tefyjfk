@@ -326,6 +326,7 @@ pub fn compress_video(source: &Path, level: &str) -> Result<PathBuf, String> {
         .arg(source)
         .args([
             "-vf", &vf, "-c:v", "libx264", "-preset", "slow", "-crf", crf,
+            "-x264-params", "aq-mode=3:colorprim=bt709:transfer=bt709:colormatrix=bt709",
             "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709",
             "-color_trc", "bt709", "-color_range", "tv",
             "-c:a", "aac", "-b:a", audio_rate, "-ar", "48000", "-movflags", "+faststart", "-y",
@@ -340,20 +341,52 @@ pub fn compress_video(source: &Path, level: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-pub fn youtube_copy(source: &Path, target_height: u32) -> Result<PathBuf, String> {
+fn seo_slug(title: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in title.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+pub fn youtube_copy(
+    source: &Path,
+    target_height: u32,
+    seo_title: Option<&str>,
+    seo_tags: Option<&str>,
+) -> Result<PathBuf, String> {
     let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
-    let target = source.with_file_name(format!("{stem}_youtube_{target_height}p.mp4"));
+    let slug = seo_title.map(seo_slug).filter(|s| !s.is_empty());
+    let base = slug.as_deref().unwrap_or(stem);
+    let target = source.with_file_name(format!("{base}_youtube_{target_height}p.mp4"));
     let vf = format!("scale=-2:{target_height}:flags=lanczos,format=yuv420p");
-    let out = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-i"])
+
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(source)
         .args([
             "-vf", &vf, "-c:v", "libx264", "-preset", "medium", "-crf", "14",
-            "-profile:v", "high", "-bf", "2", "-pix_fmt", "yuv420p",
-            "-colorspace", "bt709", "-color_primaries", "bt709",
+            "-profile:v", "high", "-bf", "2", "-g", "120",
+            "-x264-params", "aq-mode=2:deblock=-2,-2:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+            "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709",
             "-color_trc", "bt709", "-color_range", "tv",
-            "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-movflags", "+faststart", "-y",
-        ])
+            "-c:a", "aac", "-b:a", "320k", "-ar", "48000",
+        ]);
+    if let Some(t) = seo_title.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["-metadata", &format!("title={t}")]);
+    }
+    if let Some(tags) = seo_tags.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["-metadata", &format!("comment={tags}")]);
+    }
+    let out = cmd
+        .args(["-movflags", "+faststart", "-y"])
         .arg(&target)
         .creation_flags(CREATE_NO_WINDOW)
         .output()

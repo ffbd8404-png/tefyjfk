@@ -203,8 +203,13 @@ fn run_compress(path: String, level: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn run_youtube(path: String, height: u32) -> Result<String, String> {
-    let out = youtube_copy(Path::new(&path), height)?;
+fn run_youtube(
+    path: String,
+    height: u32,
+    seo_title: Option<String>,
+    seo_tags: Option<String>,
+) -> Result<String, String> {
+    let out = youtube_copy(Path::new(&path), height, seo_title.as_deref(), seo_tags.as_deref())?;
     Ok(out.display().to_string())
 }
 
