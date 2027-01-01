@@ -547,7 +547,16 @@ fn start_ffmpeg_ddagrab(
         filters.push(
             "scale=iw:ih:in_range=full:out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int".to_string()
         );
-        let hw = if preset_kind == "gpu" { detect_hw_encoder() } else { "libx264" };
+        let hw = if preset_kind == "gpu" {
+            match detect_hw_encoder() {
+                "h264_qsv" if fps <= 144 => "h264_qsv",
+                "h264_amf" if fps <= 120 => "h264_amf",
+                "h264_nvenc" if fps <= 240 => "h264_nvenc",
+                _ => "libx264",
+            }
+        } else {
+            "libx264"
+        };
         match hw {
             "h264_nvenc" => {
                 filters.push("format=nv12".to_string());
@@ -613,7 +622,7 @@ fn start_ffmpeg_ddagrab(
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     cmd.spawn().map_err(|e| format!("Failed to start ffmpeg: {e}"))
 }
@@ -799,7 +808,22 @@ impl Recording {
                     let _ = stdin.flush();
                     drop(stdin);
                 }
-                let _ = child.wait();
+                let out = child.wait_with_output();
+                if let Ok(o) = out {
+                    let vid_len = std::fs::metadata(&self.video_path).map(|m| m.len()).unwrap_or(0);
+                    if vid_len == 0 {
+                        let _ = std::fs::remove_file(&self.video_path);
+                        for w in &wavs {
+                            let _ = std::fs::remove_file(w);
+                        }
+                        let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        return Err(if msg.is_empty() {
+                            "Recording produced an empty video file.".to_string()
+                        } else {
+                            format!("FFmpeg recording failed: {msg}")
+                        });
+                    }
+                }
                 0
             }
         };
@@ -836,6 +860,7 @@ impl Recording {
                 if ok {
                     let _ = std::fs::remove_file(&self.video_path);
                 } else {
+                    let _ = std::fs::remove_file(&self.path);
                     let _ = std::fs::rename(&self.video_path, &self.path);
                 }
                 for w in &wavs {
