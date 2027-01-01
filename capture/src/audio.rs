@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use wasapi::{
-    get_default_device, initialize_mta, Direction, SampleType, StreamMode, WaveFormat,
+    get_default_device, initialize_mta, Direction, SampleType, ShareMode, WaveFormat,
 };
 
 fn write_float_wav_header(file: &mut File, channels: u16, sample_rate: u32) -> std::io::Result<()> {
@@ -49,14 +49,10 @@ fn spawn_capture_thread(
     thread::spawn(move || {
         let _ = initialize_mta();
         let device = get_default_device(&device_dir).ok()?;
-        let mut client = device.get_audioclient().ok()?;
-        let fmt = WaveFormat::new(32, 32, SampleType::Float, 48000, 2, None);
-        let mode = StreamMode::PollingShared {
-            autoconvert: true,
-            buffer_duration_hns: 200_000,
-        };
+        let mut client = device.get_iaudioclient().ok()?;
+        let fmt = WaveFormat::new(32, 32, &SampleType::Float, 48000, 2, None);
         // Loopback uses Direction::Render for device lookup and Direction::Capture on initialize_client.
-        client.initialize_client(&fmt, Direction::Capture, mode, None).ok()?;
+        client.initialize_client(&fmt, 200_000, &Direction::Capture, &ShareMode::Shared, true).ok()?;
         let capture = client.get_audiocaptureclient().ok()?;
         let mut file = File::create(&path).ok()?;
         write_float_wav_header(&mut file, 2, 48000).ok()?;
