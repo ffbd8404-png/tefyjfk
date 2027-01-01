@@ -449,12 +449,15 @@ fn start_ffmpeg_ddagrab(
         cmd.args(["-vf", &filters.join(","), "-c:v", "libx264rgb", "-preset", "veryfast", "-crf", "0", "-pix_fmt", "rgb24"]);
     } else {
         let pix = if color_mode == "444" { "yuv444p" } else { "yuv420p" };
+        filters.push(
+            "scale=iw:ih:in_range=full:out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int".to_string()
+        );
         filters.push(format!("format={pix}"));
         filters.push("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv".to_string());
         let speed = if fps <= 30 { "fast" } else { "veryfast" };
         cmd.args([
             "-vf", &filters.join(","),
-            "-c:v", "libx264", "-preset", speed, "-crf", "10",
+            "-c:v", "libx264", "-preset", speed, "-crf", "14",
             "-x264-params", "no-deblock=1:aq-mode=2:colorprim=bt709:transfer=bt709:colormatrix=bt709",
             "-colorspace", "bt709", "-color_primaries", "bt709",
             "-color_trc", "bt709", "-color_range", "tv",
@@ -477,7 +480,7 @@ fn start_ffmpeg_ddagrab(
 
 fn compute_bitrate(width: u32, height: u32, fps: u32) -> u32 {
     let pixels_per_sec = u64::from(width) * u64::from(height) * u64::from(fps);
-    (pixels_per_sec / 3).clamp(15_000_000, 65_000_000) as u32
+    (pixels_per_sec / 6).clamp(8_000_000, 28_000_000) as u32
 }
 
 enum Backend {
