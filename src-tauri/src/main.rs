@@ -5,10 +5,10 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use capture::{
-    capture_preview_data_url, compress_video, copy_image_to_clipboard, ffmpeg_available,
-    list_audio_inputs, list_displays_and_windows, list_media_files, load_png_info,
-    render_4x_png, take_screenshot as capture_screenshot, trim_video, window_region,
-    youtube_copy, Recording,
+    capture_preview_data_url, compress_video, copy_image_to_clipboard, detect_hw_encoder,
+    ffmpeg_available, list_audio_inputs, list_displays_and_windows, list_media_files,
+    load_png_info, recommended_fps, render_4x_png, take_screenshot as capture_screenshot,
+    trim_video, window_region, youtube_copy, Recording,
 };
 use tauri::{LogicalSize, Manager, State};
 
@@ -22,11 +22,21 @@ fn recordings_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-fn get_env_info() -> (Vec<(String, String)>, Vec<(String, String)>, Vec<String>, bool) {
+fn get_env_info() -> (
+    Vec<(String, String, u32)>,
+    Vec<(String, String)>,
+    Vec<String>,
+    bool,
+    String,
+    u32,
+) {
     let (displays, windows) = list_displays_and_windows();
     let mics = list_audio_inputs();
     let has_ffmpeg = ffmpeg_available();
-    (displays, windows, mics, has_ffmpeg)
+    let hw = detect_hw_encoder().to_string();
+    let primary_hz = displays.first().map(|d| d.2).unwrap_or(60);
+    let auto_fps = recommended_fps(primary_hz, &hw);
+    (displays, windows, mics, has_ffmpeg, hw, auto_fps)
 }
 
 #[tauri::command]
@@ -96,6 +106,7 @@ fn start(
     region: Option<(u32, u32, u32, u32)>,
     system_audio: bool,
     mic_audio: bool,
+    mic_device: Option<String>,
 ) -> Result<(String, bool), String> {
     let mut current = session.0.lock().map_err(|e| e.to_string())?;
     if current.is_some() {
@@ -103,14 +114,24 @@ fn start(
     }
     let folder = recordings_dir(&app)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
-    let ext = if target.starts_with("window:") || (preset == "gpu" && color_mode == "420" && region.is_none() && brightness == 0 && contrast == 0) {
-        "mp4"
-    } else {
+    let ext = if preset == "lossless" || color_mode == "444" {
         "mkv"
+    } else {
+        "mp4"
     };
     let path = folder.join(format!("rs_{stamp}.{ext}"));
     let recording = Recording::start(
-        path, fps, &preset, &color_mode, &target, brightness, contrast, region, system_audio, mic_audio,
+        path,
+        fps,
+        &preset,
+        &color_mode,
+        &target,
+        brightness,
+        contrast,
+        region,
+        system_audio,
+        mic_audio,
+        mic_device.as_deref(),
     )?;
     let shown = recording.path.display().to_string();
     let can_pause = recording.supports_pause();

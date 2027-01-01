@@ -11,7 +11,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
@@ -38,12 +38,14 @@ pub struct Options {
     bitrate: u32,
     path: PathBuf,
     frames: Arc<AtomicU64>,
+    active: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
 }
 
 pub struct Handler {
     encoder: Option<VideoEncoder>,
     frames: Arc<AtomicU64>,
+    active: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
 }
 
@@ -59,7 +61,7 @@ impl GraphicsCaptureApiHandler for Handler {
             ContainerSettingsBuilder::default(),
             &o.path,
         )?;
-        Ok(Self { encoder: Some(encoder), frames: o.frames, paused: o.paused })
+        Ok(Self { encoder: Some(encoder), frames: o.frames, active: o.active, paused: o.paused })
     }
 
     fn on_frame_arrived(
@@ -71,6 +73,9 @@ impl GraphicsCaptureApiHandler for Handler {
             return Ok(());
         }
         if let Some(encoder) = self.encoder.as_mut() {
+            if !self.active.load(Ordering::Relaxed) {
+                self.active.store(true, Ordering::Release);
+            }
             encoder.send_frame(frame)?;
             self.frames.fetch_add(1, Ordering::Relaxed);
         }
@@ -94,19 +99,20 @@ pub fn to_base64(bytes: &[u8]) -> String {
     out
 }
 
-/// Lists displays `(id, label)` and windows `(id, label)`.
-pub fn list_displays_and_windows() -> (Vec<(String, String)>, Vec<(String, String)>) {
+/// Lists displays `(id, label, refresh_hz)` and windows `(id, label)`.
+pub fn list_displays_and_windows() -> (Vec<(String, String, u32)>, Vec<(String, String)>) {
     let mut displays = Vec::new();
     if let Ok(monitors) = Monitor::enumerate() {
         for (idx, m) in monitors.iter().enumerate() {
             let w = m.width().unwrap_or(0);
             let h = m.height().unwrap_or(0);
+            let hz = m.refresh_rate().unwrap_or(60).clamp(24, 360);
             let tag = if idx == 0 { "Primary" } else { "Display" };
-            displays.push((format!("monitor:{idx}"), format!("{tag} — {w}×{h} ({idx})")));
+            displays.push((format!("monitor:{idx}"), format!("{tag} — {w}×{h} @ {hz} Hz"), hz));
         }
     }
     if displays.is_empty() {
-        displays.push(("monitor:0".into(), "Primary Display".into()));
+        displays.push(("monitor:0".into(), "Primary Display @ 60 Hz".into(), 60));
     }
 
     let mut windows = Vec::new();
@@ -162,6 +168,54 @@ pub fn ffmpeg_available() -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+static HW_ENCODER: OnceLock<String> = OnceLock::new();
+
+/// Probes GPU H.264 encoders once (`h264_nvenc`, `h264_qsv`, `h264_amf`) and falls back to `libx264`.
+pub fn detect_hw_encoder() -> &'static str {
+    HW_ENCODER
+        .get_or_init(|| {
+            if !ffmpeg_available() {
+                return "wgc".to_string();
+            }
+            for enc in ["h264_nvenc", "h264_qsv", "h264_amf"] {
+                let ok = Command::new("ffmpeg")
+                    .args([
+                        "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.05:r=30",
+                        "-vf", "format=nv12",
+                        "-c:v", enc, "-frames:v", "1", "-f", "null", "-",
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok {
+                    return enc.to_string();
+                }
+            }
+            "libx264".to_string()
+        })
+        .as_str()
+}
+
+/// Computes the highest smooth FPS for the user's display refresh rate and encoder without overloading the PC.
+pub fn recommended_fps(refresh_hz: u32, hw_encoder: &str) -> u32 {
+    let hz = refresh_hz.clamp(24, 240);
+    if matches!(hw_encoder, "h264_nvenc" | "h264_qsv" | "h264_amf") {
+        // Hardware GPU encoders sustain up to 120 fps smoothly with minimal CPU load.
+        hz.min(120)
+    } else {
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        if threads >= 8 {
+            hz.min(60)
+        } else {
+            hz.min(30)
+        }
+    }
 }
 
 pub fn list_media_files(folder: &Path, exts: &[&str]) -> Vec<(String, String, u64)> {
@@ -385,18 +439,20 @@ pub fn youtube_copy(
     let slug = seo_title.map(seo_slug).filter(|s| !s.is_empty());
     let base = slug.as_deref().unwrap_or(stem);
     let target = source.with_file_name(format!("{base}_youtube_{target_height}p.mp4"));
-    let vf = format!("scale=-2:{target_height}:flags=lanczos,format=yuv420p");
+    let vf = format!(
+        "scale=-2:{target_height}:in_range=tv:out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,unsharp=3:3:0.3:3:3:0.0,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+    );
 
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(source)
         .args([
-            "-vf", &vf, "-c:v", "libx264", "-preset", "medium", "-crf", "14",
+            "-vf", &vf, "-c:v", "libx264", "-preset", "medium", "-crf", "18",
             "-profile:v", "high", "-bf", "2", "-g", "120",
-            "-x264-params", "aq-mode=2:deblock=-2,-2:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+            "-x264-params", "aq-mode=2:deblock=-1,-1:colorprim=bt709:transfer=bt709:colormatrix=bt709",
             "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709",
             "-color_trc", "bt709", "-color_range", "tv",
-            "-c:a", "aac", "-b:a", "320k", "-ar", "48000",
+            "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
         ]);
     if let Some(t) = seo_title.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["-metadata", &format!("title={t}")]);
@@ -458,25 +514,95 @@ fn start_ffmpeg_ddagrab(
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &graph]);
 
+    let fps_str = fps.to_string();
+    let gop_str = (fps * 2).clamp(48, 240).to_string();
+
     if preset_kind == "lossless" {
         filters.push("format=rgb24".to_string());
-        cmd.args(["-vf", &filters.join(","), "-c:v", "libx264rgb", "-preset", "veryfast", "-crf", "0", "-pix_fmt", "rgb24"]);
-    } else {
-        let pix = if color_mode == "444" { "yuv444p" } else { "yuv420p" };
+        cmd.args([
+            "-vf", &filters.join(","),
+            "-fps_mode", "cfr", "-r", &fps_str,
+            "-c:v", "libx264rgb", "-preset", "veryfast", "-crf", "0", "-pix_fmt", "rgb24",
+        ]);
+    } else if color_mode == "444" {
         filters.push(
             "scale=iw:ih:in_range=full:out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int".to_string()
         );
-        filters.push(format!("format={pix}"));
+        filters.push("format=yuv444p".to_string());
         filters.push("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv".to_string());
-        let speed = if fps <= 30 { "fast" } else { "veryfast" };
         cmd.args([
             "-vf", &filters.join(","),
-            "-c:v", "libx264", "-preset", speed, "-crf", "8",
-            "-x264-params", "no-deblock=1:aq-mode=2:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+            "-fps_mode", "cfr", "-r", &fps_str,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-profile:v", "high444", "-g", &gop_str,
+            "-x264-params", "aq-mode=2:deblock=-1,-1:colorprim=bt709:transfer=bt709:colormatrix=bt709",
             "-colorspace", "bt709", "-color_primaries", "bt709",
             "-color_trc", "bt709", "-color_range", "tv",
-            "-pix_fmt", pix,
+            "-pix_fmt", "yuv444p",
         ]);
+    } else {
+        // Standard 4:2:0 — exact BT.709 color accuracy, subtle luma sharpening for crisp text,
+        // CFR for smooth editing (Premiere/DaVinci/CapCut), and YouTube/TikTok ready H.264 High.
+        filters.push("unsharp=3:3:0.35:3:3:0.0".to_string());
+        filters.push(
+            "scale=iw:ih:in_range=full:out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int".to_string()
+        );
+        let hw = if preset_kind == "gpu" { detect_hw_encoder() } else { "libx264" };
+        match hw {
+            "h264_nvenc" => {
+                filters.push("format=nv12".to_string());
+                filters.push("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv".to_string());
+                cmd.args([
+                    "-vf", &filters.join(","),
+                    "-fps_mode", "cfr", "-r", &fps_str,
+                    "-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq",
+                    "-rc", "vbr", "-cq", "22", "-b:v", "0",
+                    "-profile:v", "high", "-g", &gop_str, "-bf", "2",
+                    "-spatial-aq", "1", "-temporal-aq", "1",
+                    "-colorspace", "bt709", "-color_primaries", "bt709",
+                    "-color_trc", "bt709", "-color_range", "tv",
+                ]);
+            }
+            "h264_qsv" => {
+                filters.push("format=nv12".to_string());
+                filters.push("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv".to_string());
+                cmd.args([
+                    "-vf", &filters.join(","),
+                    "-fps_mode", "cfr", "-r", &fps_str,
+                    "-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "22",
+                    "-profile:v", "high", "-g", &gop_str, "-bf", "2",
+                    "-colorspace", "bt709", "-color_primaries", "bt709",
+                    "-color_trc", "bt709", "-color_range", "tv",
+                ]);
+            }
+            "h264_amf" => {
+                filters.push("format=nv12".to_string());
+                filters.push("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv".to_string());
+                cmd.args([
+                    "-vf", &filters.join(","),
+                    "-fps_mode", "cfr", "-r", &fps_str,
+                    "-c:v", "h264_amf", "-quality", "balanced",
+                    "-rc", "cqp", "-qp_i", "22", "-qp_p", "22",
+                    "-profile:v", "high", "-g", &gop_str,
+                    "-colorspace", "bt709", "-color_primaries", "bt709",
+                    "-color_trc", "bt709", "-color_range", "tv",
+                ]);
+            }
+            _ => {
+                filters.push("format=yuv420p".to_string());
+                filters.push("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv".to_string());
+                cmd.args([
+                    "-vf", &filters.join(","),
+                    "-fps_mode", "cfr", "-r", &fps_str,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                    "-profile:v", "high", "-g", &gop_str, "-bf", "2",
+                    "-x264-params", "aq-mode=2:deblock=-1,-1:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+                    "-colorspace", "bt709", "-color_primaries", "bt709",
+                    "-color_trc", "bt709", "-color_range", "tv",
+                    "-pix_fmt", "yuv420p",
+                ]);
+            }
+        }
     }
 
     if path.extension().and_then(|e| e.to_str()) == Some("mp4") {
@@ -494,7 +620,7 @@ fn start_ffmpeg_ddagrab(
 
 fn compute_bitrate(width: u32, height: u32, fps: u32) -> u32 {
     let pixels_per_sec = u64::from(width) * u64::from(height) * u64::from(fps);
-    (pixels_per_sec / 6).clamp(8_000_000, 28_000_000) as u32
+    (pixels_per_sec / 30).clamp(2_000_000, 8_000_000) as u32
 }
 
 enum Backend {
@@ -529,6 +655,7 @@ impl Recording {
         region: Option<(u32, u32, u32, u32)>,
         system_audio: bool,
         mic_audio: bool,
+        mic_device: Option<&str>,
     ) -> Result<Self, String> {
         let fps = fps.clamp(24, 360);
         let stamp = std::time::SystemTime::now()
@@ -536,29 +663,47 @@ impl Recording {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let folder = path.parent().unwrap_or_else(|| Path::new("."));
-        let audio = AudioSession::start(folder, stamp, system_audio, mic_audio);
-        let video_path = if audio.is_some() && ffmpeg_available() {
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("mkv");
+        let has_ff = ffmpeg_available();
+        let want_audio = (system_audio || mic_audio) && has_ff;
+        let video_path = if want_audio {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
             path.with_file_name(format!("tmp_vid_{stamp}.{ext}"))
         } else {
             path.clone()
         };
+        let active = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
 
-        let needs_ffmpeg = preset != "gpu" || color_mode == "444" || region.is_some()
-            || brightness != 0 || contrast != 0;
-
-        if needs_ffmpeg && !target.starts_with("window:") && ffmpeg_available() {
+        // Prefer FFmpeg ddagrab for all monitor/region captures so GPU encoders (NVENC/QSV/AMF),
+        // CFR, exact BT.709 color tags, sharpening, and compact file sizes are always used.
+        if !target.starts_with("window:") && has_ff {
+            // Pre-arm WASAPI audio streams (discarding packets until FFmpeg writes frame 0)
+            // so audio and video lock together with zero startup offset.
+            let audio = AudioSession::start(
+                folder, stamp, system_audio, mic_audio, mic_device, active.clone(), paused,
+            );
             let idx: usize = target.strip_prefix("monitor:").and_then(|s| s.parse().ok()).unwrap_or(0);
             let child = start_ffmpeg_ddagrab(
                 &video_path, idx, fps, preset, color_mode, brightness, contrast, region,
             )?;
+            let watch_path = video_path.clone();
+            let watch_active = active;
+            std::thread::spawn(move || {
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_secs(4) {
+                    if std::fs::metadata(&watch_path).map(|m| m.len() > 0).unwrap_or(false) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                watch_active.store(true, Ordering::Release);
+            });
             return Ok(Self { backend: Backend::Ffmpeg { child }, audio, path, video_path });
         }
 
         let cursor = CursorCaptureSettings::WithCursor;
         let interval = MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(1.0 / f64::from(fps)));
         let frames = Arc::new(AtomicU64::new(0));
-        let paused = Arc::new(AtomicBool::new(false));
 
         if let Some(title) = target.strip_prefix("window:") {
             let win = Window::enumerate()
@@ -569,9 +714,16 @@ impl Recording {
             let width = (win.width().map_err(|e| e.to_string())?.max(2) as u32) & !1;
             let height = (win.height().map_err(|e| e.to_string())?.max(2) as u32) & !1;
             let bitrate = compute_bitrate(width, height, fps);
+            let audio = if has_ff {
+                AudioSession::start(
+                    folder, stamp, system_audio, mic_audio, mic_device, active.clone(), paused.clone(),
+                )
+            } else {
+                None
+            };
             let options = Options {
                 width, height, fps, bitrate, path: video_path.clone(),
-                frames: frames.clone(), paused: paused.clone(),
+                frames: frames.clone(), active, paused: paused.clone(),
             };
             let settings = Settings::new(
                 win, cursor, DrawBorderSettings::Default, SecondaryWindowSettings::Default,
@@ -589,9 +741,16 @@ impl Recording {
         let width = (monitor.width().map_err(|e| e.to_string())? & !1).max(2);
         let height = (monitor.height().map_err(|e| e.to_string())? & !1).max(2);
         let bitrate = compute_bitrate(width, height, fps);
+        let audio = if has_ff {
+            AudioSession::start(
+                folder, stamp, system_audio, mic_audio, mic_device, active.clone(), paused.clone(),
+            )
+        } else {
+            None
+        };
         let options = Options {
             width, height, fps, bitrate, path: video_path.clone(),
-            frames: frames.clone(), paused: paused.clone(),
+            frames: frames.clone(), active, paused: paused.clone(),
         };
         let settings = Settings::new(
             monitor, cursor, DrawBorderSettings::Default, SecondaryWindowSettings::Default,
@@ -656,14 +815,19 @@ impl Recording {
                 }
                 if wavs.len() == 2 {
                     cmd.args([
-                        "-filter_complex", "[1:a][2:a]amix=inputs=2:duration=longest:normalize=0[aout]",
+                        "-filter_complex",
+                        "[1:a]aresample=48000,aformat=channel_layouts=stereo[a1];[2:a]aresample=48000,aformat=channel_layouts=stereo[a2];[a1][a2]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]",
                         "-map", "0:v:0", "-map", "[aout]",
                     ]);
                 } else {
-                    cmd.args(["-map", "0:v:0", "-map", "1:a:0"]);
+                    cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-ac", "2"]);
+                }
+                cmd.args(["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-shortest"]);
+                if self.path.extension().and_then(|e| e.to_str()) == Some("mp4") {
+                    cmd.args(["-movflags", "+faststart"]);
                 }
                 let ok = cmd
-                    .args(["-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-shortest", "-y"])
+                    .arg("-y")
                     .arg(&self.path)
                     .creation_flags(CREATE_NO_WINDOW)
                     .status()

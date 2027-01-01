@@ -78,9 +78,9 @@
       <div class="row"><span class="lbl">Window</span><select id="sel-window"></select></div>
       <div class="row"><span class="lbl">Frame rate</span>
         <div class="seg" id="seg-fps">
-          <button data-v="auto">Auto</button>
+          <button data-v="auto" class="active">Auto</button>
           <button data-v="30">30</button>
-          <button data-v="60" class="active">60</button>
+          <button data-v="60">60</button>
           <button data-v="120">120</button>
           <button data-v="144">144</button>
           <button data-v="240">240</button>
@@ -92,15 +92,15 @@
       <h3>Quality</h3>
       <div class="row"><span class="lbl">Preset</span>
         <div class="seg" id="seg-preset">
-          <button data-v="gpu">GPU</button>
-          <button data-v="sharp" class="active">Sharp text</button>
+          <button data-v="gpu" class="active">GPU</button>
+          <button data-v="sharp">Sharp text</button>
           <button data-v="lossless">Lossless</button>
         </div>
       </div>
       <div class="row"><span class="lbl">Color</span>
         <div class="seg" id="seg-color">
-          <button data-v="420">Standard 4:2:0</button>
-          <button data-v="444" class="active">Full 4:4:4</button>
+          <button data-v="420" class="active">Standard 4:2:0</button>
+          <button data-v="444">Full 4:4:4</button>
         </div>
       </div>
       <div class="row"><span class="lbl">Compress to</span>
@@ -121,7 +121,7 @@
     <div class="card">
       <h3>Audio</h3>
       <div class="row"><span class="lbl">System sound</span>
-        <div class="toggle-wrap" id="tog-sys"><span id="sys-txt" style="color:#98a0b3">Off</span><div id="sw-sys" class="switch"></div></div>
+        <div class="toggle-wrap" id="tog-sys"><span id="sys-txt" style="color:#30d158">On</span><div id="sw-sys" class="switch on"></div></div>
       </div>
       <div class="row"><span class="lbl">Microphone</span>
         <div class="toggle-wrap" id="tog-mic"><span id="mic-txt" style="color:#98a0b3">Off</span><div id="sw-mic" class="switch"></div></div>

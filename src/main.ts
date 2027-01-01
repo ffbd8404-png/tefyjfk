@@ -4,12 +4,12 @@ const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as
 
 const state = {
   source: "full",
-  fps: "60",
-  preset: "sharp",
-  color: "444",
+  fps: "auto",
+  preset: "gpu",
+  color: "420",
   compress: "small",
   yt: "2160",
-  sysAudio: false,
+  sysAudio: true,
   micAudio: false,
   brightness: 0,
   contrast: 0,
@@ -50,7 +50,9 @@ let telemetryTimer: number | undefined;
 let paused = false;
 let targetFpsNum = 60;
 let hasFfmpeg = false;
-let availableMics: string[] = [];
+let hwEncoder = "libx264";
+let autoFpsNum = 60;
+let displayHzMap: Record<string, number> = {};
 
 function bindSegmented(id: string, key: keyof typeof state, onChange?: (v: string) => void): void {
   const wrap = el(id);
@@ -66,15 +68,30 @@ function bindSegmented(id: string, key: keyof typeof state, onChange?: (v: strin
   });
 }
 
+function computeSelectedAutoFps(): number {
+  const hz = displayHzMap[selDisplay.value] ?? autoFpsNum ?? 60;
+  if (hwEncoder === "h264_nvenc" || hwEncoder === "h264_qsv" || hwEncoder === "h264_amf") {
+    return Math.max(24, Math.min(120, hz));
+  }
+  return Math.max(24, Math.min(autoFpsNum, hz));
+}
+
 function updateSummary(): void {
   const srcName = state.source === "full"
     ? "Full screen"
     : state.source === "region"
       ? (state.region ? `Region ${state.region[2]}×${state.region[3]}` : "Region")
       : "Window";
-  const fpsName = state.fps === "auto" ? "Auto" : `${state.fps} fps`;
-  const preName = state.preset === "gpu" ? "GPU" : state.preset === "lossless" ? "Lossless" : "Sharp text";
-  summaryEl.innerHTML = `${srcName}, ${fpsName}, ${preName}<br>Color ${state.color === "444" ? "4:4:4" : "4:2:0"} · Compress ${state.compress} · YT ${state.yt === "2160" ? "4K" : "1440p"}`;
+  const fpsName = state.fps === "auto" ? `Auto (${computeSelectedAutoFps()} fps)` : `${state.fps} fps`;
+  const preName = state.preset === "gpu" ? `GPU (${hwEncoder})` : state.preset === "lossless" ? "Lossless" : "Sharp text";
+  const audName = state.sysAudio && state.micAudio
+    ? "Sys + Mic"
+    : state.sysAudio
+      ? "System audio"
+      : state.micAudio
+        ? "Mic only"
+        : "Muted";
+  summaryEl.innerHTML = `${srcName}, ${fpsName}, ${preName}<br>Color ${state.color === "444" ? "4:4:4" : "4:2:0"} · ${audName} · YT ${state.yt === "2160" ? "4K" : "1440p"}`;
 }
 
 bindSegmented("seg-source", "source");
@@ -89,9 +106,7 @@ el("tog-sys").onclick = () => {
   el("sw-sys").classList.toggle("on", state.sysAudio);
   el("sys-txt").textContent = state.sysAudio ? "On" : "Off";
   el("sys-txt").style.color = state.sysAudio ? "#30d158" : "#98a0b3";
-  if (state.sysAudio && !availableMics.some((m) => m.toLowerCase().includes("stereo mix"))) {
-    statusEl.textContent = "Note: System sound requires 'Stereo Mix' enabled in Windows Sound Settings.";
-  }
+  updateSummary();
 };
 
 el("tog-mic").onclick = () => {
@@ -100,7 +115,10 @@ el("tog-mic").onclick = () => {
   el("mic-txt").textContent = state.micAudio ? "On" : "Off";
   el("mic-txt").style.color = state.micAudio ? "#30d158" : "#98a0b3";
   micRow.style.display = state.micAudio ? "flex" : "none";
+  updateSummary();
 };
+
+selDisplay.onchange = () => updateSummary();
 
 rngBright.oninput = () => {
   state.brightness = Number(rngBright.value);
@@ -113,14 +131,17 @@ rngContrast.oninput = () => {
 
 async function refreshEnv(): Promise<void> {
   try {
-    const [displays, windows, mics, ff] = await invoke<
-      [[string, string][], [string, string][], string[], boolean]
+    const [displays, windows, mics, ff, hw, recFps] = await invoke<
+      [[string, string, number][], [string, string][], string[], boolean, string, number]
     >("get_env_info");
     hasFfmpeg = ff;
-    availableMics = mics;
+    hwEncoder = hw;
+    autoFpsNum = recFps;
+    displayHzMap = {};
 
     selDisplay.innerHTML = "";
-    for (const [id, label] of displays) {
+    for (const [id, label, hz] of displays) {
+      displayHzMap[id] = hz;
       const o = document.createElement("option");
       o.value = id;
       o.textContent = label;
@@ -140,7 +161,8 @@ async function refreshEnv(): Promise<void> {
       o.textContent = m;
       selMic.appendChild(o);
     }
-    statusEl.textContent = `Ready | FFmpeg: ${hasFfmpeg ? "OK (4:4:4 & Exports)" : "Missing"} | Mics: ${mics.length}`;
+    updateSummary();
+    statusEl.textContent = `Ready | Encoder: ${hwEncoder} | Auto: ${computeSelectedAutoFps()} fps | Mics: ${mics.length}`;
   } catch (e) {
     statusEl.textContent = `Init error: ${e}`;
   }
@@ -510,7 +532,7 @@ async function doRecord(reg: [number, number, number, number] | null): Promise<v
     const target = state.source === "window"
       ? (selWindow.value || "monitor:0")
       : (selDisplay.value || "monitor:0");
-    const fpsNum = state.fps === "auto" ? 30 : Number(state.fps);
+    const fpsNum = state.fps === "auto" ? computeSelectedAutoFps() : Number(state.fps);
     targetFpsNum = fpsNum;
 
     const [path, canPause] = await invoke<[string, boolean]>("start", {
@@ -523,6 +545,7 @@ async function doRecord(reg: [number, number, number, number] | null): Promise<v
       region: reg,
       systemAudio: state.sysAudio,
       micAudio: state.micAudio,
+      micDevice: state.micAudio ? (selMic.value || null) : null,
     });
     activeMs = 0;
     lastTick = Date.now();
