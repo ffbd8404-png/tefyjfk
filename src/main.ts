@@ -94,7 +94,9 @@ stopBtn.onclick = async () => {
     const [path, frames] = await invoke<[string, number]>("stop");
     document.body.classList.remove("recording");
     const secs = Math.max(activeMs / 1000, 0.1);
-    statusEl.textContent = `Saved ${path} | ${frames} frames (${(frames / secs).toFixed(1)} fps avg)`;
+    statusEl.textContent = frames > 0
+      ? `Saved ${path} | ${frames} frames (${(frames / secs).toFixed(1)} fps avg)`
+      : `Saved ${path} (Sharp 4:4:4 BT.709)`;
   } catch (error) {
     document.body.classList.remove("recording");
     statusEl.textContent = `Error: ${error}`;

@@ -1,7 +1,11 @@
-//! Windows Graphics Capture into the hardware H.264 encoder.
-//! Supports monitors, windows, quality bitrates, cursor toggle, and pause/resume.
+//! Screen capture backend:
+//! - `sharp444` (monitors, when `ffmpeg` is in PATH): `ddagrab` -> `libx264` 4:4:4 BT.709 (exact colors).
+//! - `standard` / `high` / `ultra` (or windows / no FFmpeg): `windows-capture` GPU hardware encoder.
 
+use std::io::Write;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +24,7 @@ use windows_capture::settings::{
 use windows_capture::window::Window;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone)]
 pub struct Options {
@@ -101,21 +106,73 @@ pub fn list_targets() -> Vec<(String, String)> {
     targets
 }
 
+fn ffmpeg_available() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn start_ffmpeg_ddagrab(
+    path: &PathBuf,
+    output_idx: usize,
+    fps: u32,
+    show_cursor: bool,
+) -> Result<Child, String> {
+    let graph = format!(
+        "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse={}:output_fmt=bgra:allow_fallback=0",
+        u8::from(show_cursor)
+    );
+    let vf = "format=yuv444p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+    let preset = if fps <= 30 { "fast" } else { "veryfast" };
+    Command::new("ffmpeg")
+        .args([
+            "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", &graph,
+            "-vf", vf,
+            "-c:v", "libx264", "-preset", preset, "-crf", "10",
+            "-x264-params", "no-deblock=1:aq-mode=2:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+            "-colorspace", "bt709", "-color_primaries", "bt709",
+            "-color_trc", "bt709", "-color_range", "tv",
+            "-pix_fmt", "yuv444p", "-movflags", "+faststart", "-y",
+        ])
+        .arg(path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to start ffmpeg: {e}"))
+}
+
 fn compute_bitrate(width: u32, height: u32, fps: u32, quality: &str) -> u32 {
     let pixels_per_sec = u64::from(width) * u64::from(height) * u64::from(fps);
     let (divisor, min_bps, max_bps) = match quality {
         "ultra" => (2, 25_000_000_u64, 80_000_000_u64),
-        "high" => (3, 15_000_000_u64, 65_000_000_u64),
+        "high" | "sharp444" => (3, 15_000_000_u64, 65_000_000_u64),
         _ => (8, 6_000_000_u64, 40_000_000_u64),
     };
     (pixels_per_sec / divisor).clamp(min_bps, max_bps) as u32
 }
 
+enum Backend {
+    Wgc {
+        control: CaptureControl<Handler, Error>,
+        frames: Arc<AtomicU64>,
+        paused: Arc<AtomicBool>,
+    },
+    Ffmpeg {
+        child: Child,
+    },
+}
+
 /// A running recording of a monitor or window.
 pub struct Recording {
-    control: CaptureControl<Handler, Error>,
-    frames: Arc<AtomicU64>,
-    paused: Arc<AtomicBool>,
+    backend: Backend,
     pub path: PathBuf,
 }
 
@@ -128,6 +185,14 @@ impl Recording {
         show_cursor: bool,
     ) -> Result<Self, String> {
         let fps = fps.clamp(24, 360);
+
+        if quality == "sharp444" && !target.starts_with("window:") && ffmpeg_available() {
+            let idx: usize = target.strip_prefix("monitor:").and_then(|s| s.parse().ok()).unwrap_or(0);
+            if let Ok(child) = start_ffmpeg_ddagrab(&path, idx, fps, show_cursor) {
+                return Ok(Self { backend: Backend::Ffmpeg { child }, path });
+            }
+        }
+
         let cursor = if show_cursor {
             CursorCaptureSettings::WithCursor
         } else {
@@ -155,7 +220,7 @@ impl Recording {
                 interval, DirtyRegionSettings::Default, ColorFormat::Bgra8, options,
             );
             let control = Handler::start_free_threaded(settings).map_err(|e| e.to_string())?;
-            return Ok(Self { control, frames, paused, path });
+            return Ok(Self { backend: Backend::Wgc { control, frames, paused }, path });
         }
 
         let idx: usize = target.strip_prefix("monitor:").and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -175,21 +240,35 @@ impl Recording {
             interval, DirtyRegionSettings::Default, ColorFormat::Bgra8, options,
         );
         let control = Handler::start_free_threaded(settings).map_err(|e| e.to_string())?;
-        Ok(Self { control, frames, paused, path })
+        Ok(Self { backend: Backend::Wgc { control, frames, paused }, path })
     }
 
     pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
+        if let Backend::Wgc { paused: flag, .. } = &self.backend {
+            flag.store(paused, Ordering::Relaxed);
+        }
     }
 
     /// Stops capture, finishes the MP4 and returns the number of frames written.
     pub fn stop(self) -> Result<u64, String> {
-        let handler = self.control.callback();
-        self.control.stop().map_err(|e| e.to_string())?;
-        let encoder = handler.lock().encoder.take();
-        if let Some(encoder) = encoder {
-            encoder.finish().map_err(|e| e.to_string())?;
+        match self.backend {
+            Backend::Wgc { control, frames, .. } => {
+                let handler = control.callback();
+                control.stop().map_err(|e| e.to_string())?;
+                let encoder = handler.lock().encoder.take();
+                if let Some(encoder) = encoder {
+                    encoder.finish().map_err(|e| e.to_string())?;
+                }
+                Ok(frames.load(Ordering::Relaxed))
+            }
+            Backend::Ffmpeg { mut child } => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(b"q\n");
+                    let _ = stdin.flush();
+                }
+                let _ = child.wait();
+                Ok(0)
+            }
         }
-        Ok(self.frames.load(Ordering::Relaxed))
     }
 }
