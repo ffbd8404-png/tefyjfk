@@ -482,8 +482,7 @@ async function pollTelemetry(): Promise<void> {
   try {
     const [cpu, temp] = await invoke<[number | null, number | null]>("get_telemetry");
     const c = cpu !== null ? `${cpu}%` : "--%";
-    const t = temp !== null ? `${temp}°C` : "--°C";
-    barSysEl.textContent = `CPU ${c} · ${t}`;
+    barSysEl.textContent = temp !== null ? `CPU ${c} · ${temp}°C` : `CPU ${c}`;
   } catch {
     // ignore
   }

@@ -64,9 +64,18 @@ fn set_window_mode(app: tauri::AppHandle, mode: String) {
 }
 
 #[tauri::command]
-fn preview_screen(target: String) -> Result<(u32, u32, String), String> {
+fn preview_screen(app: tauri::AppHandle, target: String) -> Result<(u32, u32, String), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(220));
     let idx: usize = target.strip_prefix("monitor:").and_then(|s| s.parse().ok()).unwrap_or(0);
-    capture_preview_data_url(idx)
+    let res = capture_preview_data_url(idx);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    res
 }
 
 #[tauri::command]
@@ -89,7 +98,13 @@ fn start(
     }
     let folder = recordings_dir(&app)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
-    let ext = if preset == "lossless" { "mkv" } else { "mp4" };
+    let ext = if preset == "gpu" && color_mode == "420" && region.is_none() && mic_device.is_none() && brightness == 0 && contrast == 0 && !target.starts_with("window:") {
+        "mkv"
+    } else if target.starts_with("window:") || preset == "gpu" && color_mode == "420" && region.is_none() && mic_device.is_none() && brightness == 0 && contrast == 0 {
+        "mp4"
+    } else {
+        "mkv"
+    };
     let path = folder.join(format!("rs_{stamp}.{ext}"));
     let recording = Recording::start(
         path, fps, &preset, &color_mode, &target, brightness, contrast, region, mic_device.as_deref(),
@@ -118,28 +133,38 @@ fn hide_bar(app: tauri::AppHandle) {
     }
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemTimes(idle: *mut [u32; 2], kernel: *mut [u32; 2], user: *mut [u32; 2]) -> i32;
+}
+
+fn ft_to_u64(ft: [u32; 2]) -> u64 {
+    ((ft[1] as u64) << 32) | (ft[0] as u64)
+}
+
+static PREV_CPU: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
 #[tauri::command]
 fn get_telemetry() -> (Option<u32>, Option<i32>) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile", "-Command",
-            "$c=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; \
-             $t=$null; try { $z=Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -EA Stop | Select -First 1; \
-             if($z){$t=[math]::Round(($z.CurrentTemperature-2732)/10)} } catch {}; \
-             Write-Output \"$([int]$c)|$t\""
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let Ok(output) = out else {
+    let mut idle = [0u32; 2];
+    let mut kernel = [0u32; 2];
+    let mut user = [0u32; 2];
+    let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+    if ok == 0 {
         return (None, None);
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut parts = text.trim().split('|');
-    let cpu = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
-    let temp = parts.next().and_then(|s| s.trim().parse::<i32>().ok());
-    (cpu, temp)
+    }
+    let idle_t = ft_to_u64(idle);
+    let total_t = ft_to_u64(kernel) + ft_to_u64(user);
+    let mut prev = PREV_CPU.lock().unwrap_or_else(|e| e.into_inner());
+    let (p_idle, p_total) = *prev;
+    *prev = (idle_t, total_t);
+    if p_total == 0 || total_t <= p_total {
+        return (None, None);
+    }
+    let d_total = total_t - p_total;
+    let d_idle = idle_t.saturating_sub(p_idle);
+    let pct = (((d_total.saturating_sub(d_idle)) as f64 / d_total as f64) * 100.0).round() as u32;
+    (Some(pct.min(100)), None)
 }
 
 #[tauri::command]
@@ -165,11 +190,20 @@ fn take_screenshot(
     target: String,
     region: Option<(u32, u32, u32, u32)>,
 ) -> Result<(String, u32, u32, u64, bool, String), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(220));
     let folder = recordings_dir(&app)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
     let path = folder.join(format!("shot_{stamp}.png"));
     let idx: usize = target.strip_prefix("monitor:").and_then(|s| s.parse().ok()).unwrap_or(0);
-    let (w, h, copied, data_url) = capture_screenshot(&path, idx, region)?;
+    let res = capture_screenshot(&path, idx, region);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    let (w, h, copied, data_url) = res?;
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     Ok((path.display().to_string(), w, h, size, copied, data_url))
 }

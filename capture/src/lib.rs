@@ -468,7 +468,10 @@ fn start_ffmpeg_ddagrab(
     if mic_device.is_some() {
         cmd.args(["-c:a", "aac", "-b:a", "192k", "-ar", "48000"]);
     }
-    cmd.args(["-movflags", "+faststart", "-y"])
+    if path.extension().and_then(|e| e.to_str()) == Some("mp4") {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+    cmd.arg("-y")
         .arg(path)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
@@ -607,6 +610,7 @@ impl Recording {
                 if let Some(mut stdin) = child.stdin.take() {
                     let _ = stdin.write_all(b"q\n");
                     let _ = stdin.flush();
+                    drop(stdin);
                 }
                 let _ = child.wait();
                 Ok(0)
