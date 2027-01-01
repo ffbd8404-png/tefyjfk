@@ -238,7 +238,7 @@ pub fn capture_preview_data_url(output_idx: usize) -> Result<(u32, u32, String),
 
 pub fn render_4x_png(source: &Path) -> Result<PathBuf, String> {
     let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("shot");
-    let target = source.with_name(format!("{stem}_4x.png"));
+    let target = source.with_file_name(format!("{stem}_4x.png"));
     let out = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(source)
