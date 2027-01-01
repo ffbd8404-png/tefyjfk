@@ -1,18 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use capture::{
-    list_mics as capture_mics, list_targets as capture_targets,
-    take_screenshot as capture_screenshot, Recording,
+    capture_preview_data_url, copy_image_to_clipboard, list_mics as capture_mics,
+    list_targets as capture_targets, render_4x_png, take_screenshot as capture_screenshot,
+    Recording,
 };
-use tauri::{Emitter, LogicalSize, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{LogicalSize, Manager, State};
 
 #[derive(Default)]
 struct Session(Mutex<Option<Recording>>);
 
-fn recordings_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+fn recordings_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let folder = app.path().video_dir().map_err(|e| e.to_string())?.join("Recordings");
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     Ok(folder)
@@ -26,6 +28,40 @@ fn list_targets() -> Vec<(String, String)> {
 #[tauri::command]
 fn list_mics() -> Vec<String> {
     capture_mics()
+}
+
+#[tauri::command]
+fn set_window_mode(app: tauri::AppHandle, mode: String) {
+    if let Some(win) = app.get_webview_window("main") {
+        match mode.as_str() {
+            "bar" => {
+                let _ = win.set_always_on_top(true);
+                let _ = win.set_content_protected(true);
+                let _ = win.set_size(LogicalSize::new(420.0, 76.0));
+            }
+            "viewer" => {
+                let _ = win.set_always_on_top(false);
+                let _ = win.set_content_protected(false);
+                let _ = win.set_size(LogicalSize::new(780.0, 620.0));
+            }
+            "region" => {
+                let _ = win.set_always_on_top(false);
+                let _ = win.set_content_protected(false);
+                let _ = win.set_size(LogicalSize::new(880.0, 600.0));
+            }
+            _ => {
+                let _ = win.set_always_on_top(false);
+                let _ = win.set_content_protected(false);
+                let _ = win.set_size(LogicalSize::new(500.0, 520.0));
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn preview_screen(target: String) -> Result<(u32, u32, String), String> {
+    let idx: usize = target.strip_prefix("monitor:").and_then(|s| s.parse().ok()).unwrap_or(0);
+    capture_preview_data_url(idx)
 }
 
 #[tauri::command]
@@ -52,12 +88,7 @@ fn start(
     let shown = recording.path.display().to_string();
     let can_pause = recording.supports_pause();
     *current = Some(recording);
-
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.set_always_on_top(true);
-        let _ = win.set_content_protected(true);
-        let _ = win.set_size(LogicalSize::new(420.0, 76.0));
-    }
+    set_window_mode(app, "bar".into());
     Ok((shown, can_pause))
 }
 
@@ -84,12 +115,7 @@ fn stop(app: tauri::AppHandle, session: State<Session>) -> Result<(String, u64),
     let recording = session.0.lock().map_err(|e| e.to_string())?.take().ok_or("Not recording.")?;
     let path = recording.path.display().to_string();
     let frames = recording.stop()?;
-
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.set_always_on_top(false);
-        let _ = win.set_content_protected(false);
-        let _ = win.set_size(LogicalSize::new(500.0, 520.0));
-    }
+    set_window_mode(app, "main".into());
     Ok((path, frames))
 }
 
@@ -98,47 +124,33 @@ fn take_screenshot(
     app: tauri::AppHandle,
     target: String,
     region: Option<(u32, u32, u32, u32)>,
-) -> Result<(String, u64), String> {
+) -> Result<(String, u32, u32, u64, bool, String), String> {
     let folder = recordings_dir(&app)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
     let path = folder.join(format!("shot_{stamp}.png"));
     let idx: usize = target.strip_prefix("monitor:").and_then(|s| s.parse().ok()).unwrap_or(0);
-    capture_screenshot(&path, idx, region)?;
+    let (w, h, copied, data_url) = capture_screenshot(&path, idx, region)?;
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    Ok((path.display().to_string(), size))
+    Ok((path.display().to_string(), w, h, size, copied, data_url))
 }
 
 #[tauri::command]
-fn open_region_picker(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(existing) = app.get_webview_window("region") {
-        let _ = existing.close();
-    }
-    WebviewWindowBuilder::new(&app, "region", WebviewUrl::App("index.html#region".into()))
-        .title("Select Region")
-        .fullscreen(true)
-        .transparent(true)
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .build()
+fn copy_screenshot(path: String) -> bool {
+    copy_image_to_clipboard(Path::new(&path))
+}
+
+#[tauri::command]
+fn render_4x(path: String) -> Result<String, String> {
+    let out = render_4x_png(Path::new(&path))?;
+    Ok(out.display().to_string())
+}
+
+#[tauri::command]
+fn open_file(path: String) -> Result<(), String> {
+    std::process::Command::new("explorer")
+        .arg(path)
+        .spawn()
         .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[tauri::command]
-fn set_region(app: tauri::AppHandle, x: u32, y: u32, w: u32, h: u32) -> Result<(), String> {
-    let _ = app.emit("region-selected", (x, y, w, h));
-    if let Some(win) = app.get_webview_window("region") {
-        let _ = win.close();
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn cancel_region(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("region") {
-        let _ = win.close();
-    }
     Ok(())
 }
 
@@ -152,20 +164,24 @@ fn open_folder(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+use std::path::Path;
+
 fn main() {
     tauri::Builder::default()
         .manage(Session::default())
         .invoke_handler(tauri::generate_handler![
             list_targets,
             list_mics,
+            set_window_mode,
+            preview_screen,
             start,
             recording_stats,
             set_paused,
             stop,
             take_screenshot,
-            open_region_picker,
-            set_region,
-            cancel_region,
+            copy_screenshot,
+            render_4x,
+            open_file,
             open_folder,
         ])
         .run(tauri::generate_context!())

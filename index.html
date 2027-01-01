@@ -4,43 +4,48 @@
   *{box-sizing:border-box}
   body{margin:0;padding:18px;background:#101218;color:#f5f5f7;font:13.5px "Segoe UI",sans-serif}
   h2{margin:0 0 12px;font-size:17px;font-weight:600;display:flex;align-items:center;justify-content:space-between}
-  .card{background:#181b24;border:1px solid #262b38;border-radius:14px;padding:14px;margin-bottom:12px}
+  .card{background:#1b1e27;border:1px solid #2c313f;border-radius:14px;padding:14px;margin-bottom:12px}
   .row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
   .row:last-child{margin-bottom:0}
-  label{color:#a8b0c3;font-size:12.5px;min-width:74px}
-  select,button{font:inherit;border:0;border-radius:10px;padding:8px 12px;background:#252a38;color:#fff;cursor:pointer}
+  label{color:#98a0b3;font-size:12.5px;min-width:74px}
+  select,button{font:inherit;border:0;border-radius:10px;padding:8px 12px;background:#2c313f;color:#f5f5f7;cursor:pointer}
   select{flex:1;min-width:0}
   button{border-radius:999px;padding:9px 16px;font-weight:600}
   button:disabled{opacity:.5;cursor:not-allowed}
   .btn-rec{background:#ff453a;flex:1}
   .btn-shot{background:#0a84ff}
   .btn-sec{background:#2c313f}
-  .btn-pause{background:#ff9f0a;color:#101218}
+  .btn-pause{background:#ffc14d;color:#101218}
+  .btn-green{background:#30d158;color:#101218}
   .actions{display:flex;gap:8px;align-items:center}
   #status{color:#98a0b3;font-size:12px;line-height:1.45;word-break:break-word;margin-top:10px}
-  .chk{display:flex;align-items:center;gap:8px;color:#d6dce8;font-size:13px;cursor:pointer}
-  .bar{display:none;align-items:center;justify-content:space-between;gap:10px;height:100%}
+  .chk{display:flex;align-items:center;gap:8px;color:#f5f5f7;font-size:13px;cursor:pointer}
+  .bar,.viewer,.picker{display:none}
   body.recording{padding:10px 14px}
   body.recording .setup{display:none}
-  body.recording .bar{display:flex}
+  body.recording .bar{display:flex;align-items:center;justify-content:space-between;gap:10px;height:100%}
+  body.viewer-mode .setup,body.picker-mode .setup{display:none}
+  body.viewer-mode .viewer{display:block}
+  body.picker-mode .picker{display:block}
   .dot{width:10px;height:10px;border-radius:50%;background:#ff453a;flex-shrink:0}
-  .dot.paused{background:#ff9f0a}
+  .dot.paused{background:#ffc14d}
   #clock{font-size:17px;font-weight:700;font-variant-numeric:tabular-nums;min-width:52px}
   #mb{color:#98a0b3;font-size:12px;font-variant-numeric:tabular-nums;min-width:62px}
-  body.region-mode{padding:0;background:rgba(0,0,0,0.28);overflow:hidden;user-select:none;cursor:crosshair}
-  body.region-mode .setup,body.region-mode .bar{display:none}
-  #region-overlay{display:none;position:fixed;inset:0}
-  body.region-mode #region-overlay{display:block}
-  #region-box{position:fixed;border:2px solid #0a84ff;background:rgba(10,132,255,0.16);display:none}
-  #region-hint{position:fixed;top:16px;left:50%;transform:translateX(-50%);background:#101218;color:#fff;padding:7px 14px;border-radius:999px;font-size:12.5px}
+  .canvas-box{background:#000;border:1px solid #2c313f;border-radius:10px;overflow:hidden;position:relative}
+  .zoom-bar{display:flex;align-items:center;gap:6px;margin:8px 0;flex-wrap:wrap}
+  .zoom-bar button{padding:5px 11px;font-size:12px}
+  #shot-canvas{display:block;width:100%;height:350px;cursor:grab}
+  #shot-canvas:active{cursor:grabbing}
+  #pick-canvas{display:block;width:100%;height:440px;cursor:crosshair}
 </style></head><body>
+
 <div class="setup">
   <h2><span>Pro Recorder</span><button id="refresh" class="btn-sec" style="padding:5px 11px;font-size:12px">Refresh</button></h2>
   <div class="card">
     <div class="row"><label for="target">Capture</label><select id="target"></select></div>
     <div class="row"><label>Region</label>
       <div style="display:flex;gap:6px;flex:1;align-items:center">
-        <span id="region-label" style="flex:1;color:#d6dce8;font-size:12.5px">Full screen</span>
+        <span id="region-label" style="flex:1;color:#f5f5f7;font-size:12.5px">Full screen</span>
         <button id="pick-region" class="btn-sec" style="padding:6px 12px;font-size:12px">Select Area</button>
         <button id="clear-region" class="btn-sec" style="padding:6px 10px;font-size:12px;display:none">Reset</button>
       </div>
@@ -75,9 +80,33 @@
   <button id="stop" class="btn-rec" style="flex:0 0 auto">Stop</button>
 </div>
 
-<div id="region-overlay">
-  <div id="region-hint">Drag to select area · Press Esc to cancel</div>
-  <div id="region-box"></div>
+<div class="picker">
+  <h2><span>Drag on screen preview to select region</span><button id="pick-cancel" class="btn-sec" style="padding:5px 12px;font-size:12px">Cancel (Esc)</button></h2>
+  <div class="canvas-box"><canvas id="pick-canvas"></canvas></div>
+  <div id="pick-info" style="color:#98a0b3;font-size:12px;margin-top:8px">Drag a rectangle and release to apply.</div>
 </div>
+
+<div class="viewer">
+  <h2><span id="shot-title" style="color:#30d158">Screenshot captured</span><button id="shot-back" class="btn-sec" style="padding:5px 12px;font-size:12px">← Back to recorder</button></h2>
+  <div class="canvas-box"><canvas id="shot-canvas"></canvas></div>
+  <div class="zoom-bar">
+    <button id="z-out" class="btn-sec">−</button>
+    <button id="z-fit" class="btn-sec">Fit</button>
+    <button id="z-100" class="btn-sec">100%</button>
+    <button id="z-in" class="btn-sec">+</button>
+    <button id="z-mode" class="btn-sec">Sharp</button>
+    <span id="z-label" style="color:#0a84ff;font-size:12px;font-weight:600;margin-left:4px">Fit</span>
+    <span style="color:#98a0b3;font-size:11.5px;margin-left:auto">Scroll to zoom · Drag to pan</span>
+  </div>
+  <div id="shot-meta" style="font-size:12.5px;font-weight:600;margin-bottom:2px"></div>
+  <div id="shot-path" style="color:#98a0b3;font-size:11.5px;margin-bottom:10px;word-break:break-all"></div>
+  <div class="actions">
+    <button id="shot-copy" class="btn-shot">Copy image</button>
+    <button id="shot-open" class="btn-sec">Open original</button>
+    <button id="shot-folder" class="btn-sec">Open folder</button>
+    <button id="shot-4x" class="btn-sec">Render 4x</button>
+  </div>
+</div>
+
 <script type="module" src="/src/main.ts"></script>
 </body></html>

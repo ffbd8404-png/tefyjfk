@@ -4,7 +4,7 @@
 
 use std::io::Write;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -74,6 +74,22 @@ impl GraphicsCaptureApiHandler for Handler {
     }
 }
 
+pub fn to_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
 /// Lists available monitors and visible application windows as `(id, label)`.
 pub fn list_targets() -> Vec<(String, String)> {
     let mut targets = Vec::new();
@@ -141,11 +157,28 @@ fn ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
+pub fn copy_image_to_clipboard(path: &Path) -> bool {
+    let escaped = path.display().to_string().replace('\'', "''");
+    let script = format!(
+        "Add-Type -A System.Windows.Forms,System.Drawing;\
+        $i=[Drawing.Image]::FromFile('{escaped}');\
+        [Windows.Forms.Clipboard]::SetImage($i);$i.Dispose()"
+    );
+    Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 pub fn take_screenshot(
     path: &PathBuf,
     output_idx: usize,
     region: Option<(u32, u32, u32, u32)>,
-) -> Result<(), String> {
+) -> Result<(u32, u32, bool, String), String> {
     let graph = if let Some((x, y, w, h)) = region {
         let ew = (w & !1).max(2);
         let eh = (h & !1).max(2);
@@ -171,7 +204,62 @@ pub fn take_screenshot(
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    Ok(())
+    let copied = copy_image_to_clipboard(path);
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let (w, h) = png_dimensions(&bytes).unwrap_or((0, 0));
+    let data_url = format!("data:image/png;base64,{}", to_base64(&bytes));
+    Ok((w, h, copied, data_url))
+}
+
+pub fn capture_preview_data_url(output_idx: usize) -> Result<(u32, u32, String), String> {
+    let temp = std::env::temp_dir().join(format!("pro_rec_preview_{}.png", std::process::id()));
+    let graph = format!(
+        "ddagrab=output_idx={output_idx}:framerate=30:draw_mouse=0:output_fmt=bgra:allow_fallback=0"
+    );
+    let out = Command::new("ffmpeg")
+        .args([
+            "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", &graph,
+            "-vf", "hwdownload,format=bgra",
+            "-frames:v", "1", "-pix_fmt", "rgb24", "-y",
+        ])
+        .arg(&temp)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("FFmpeg error: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let bytes = std::fs::read(&temp).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&temp);
+    let (w, h) = png_dimensions(&bytes).unwrap_or((1600, 900));
+    Ok((w, h, format!("data:image/png;base64,{}", to_base64(&bytes))))
+}
+
+pub fn render_4x_png(source: &Path) -> Result<PathBuf, String> {
+    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("shot");
+    let target = source.with_name(format!("{stem}_4x.png"));
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(source)
+        .args(["-vf", "scale=iw*4:ih*4:flags=neighbor", "-frames:v", "1", "-pix_fmt", "rgb24", "-y"])
+        .arg(&target)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("FFmpeg error: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(target)
+}
+
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    Some((w, h))
 }
 
 fn start_ffmpeg_ddagrab(

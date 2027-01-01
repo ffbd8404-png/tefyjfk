@@ -5,6 +5,6 @@
   "identifier": "com.prorecorder.app",
   "build": { "beforeBuildCommand": "npm run build", "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420", "frontendDist": "../dist" },
-  "app": { "windows": [{ "title": "Pro Recorder", "width": 480, "height": 440, "resizable": true }] },
+  "app": { "windows": [{ "title": "Pro Recorder", "width": 500, "height": 520, "resizable": true }] },
   "bundle": { "active": true, "targets": ["nsis"], "icon": ["icons/icon.ico"] }
 }
