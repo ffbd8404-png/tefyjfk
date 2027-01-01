@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Pro Recorder</title>
+<style>
+body{margin:0;padding:28px;background:#101218;color:#f5f5f7;font:14px "Segoe UI",sans-serif;text-align:center}
+select,button{font:inherit;border:0;border-radius:999px;padding:11px 22px;margin:6px;background:#2c313f;color:#fff}
+#toggle{background:#ff453a;min-width:160px}#clock{font-size:34px;margin:14px}#status{color:#98a0b3;word-break:break-all}
+</style></head><body>
+<div id="clock">00:00</div>
+<select id="fps"><option>30</option><option selected>60</option><option>120</option><option>240</option></select>
+<button id="toggle">Start recording</button>
+<p id="status">Step 1: video only, primary monitor. No sound yet.</p>
+<script type="module" src="/src/main.ts"></script>
+</body></html>
