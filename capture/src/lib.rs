@@ -1,5 +1,5 @@
 //! Screen capture backend:
-//! - `sharp444` (monitors, when `ffmpeg` is in PATH): `ddagrab` -> `libx264` 4:4:4 BT.709 (exact colors).
+//! - `sharp444` (monitors, when `ffmpeg` is in PATH): `ddagrab` -> `hwdownload,format=bgra,format=yuv444p` + `BT.709`.
 //! - `standard` / `high` / `ultra` (or windows / no FFmpeg): `windows-capture` GPU hardware encoder.
 
 use std::io::Write;
@@ -106,6 +106,30 @@ pub fn list_targets() -> Vec<(String, String)> {
     targets
 }
 
+/// Lists DirectShow audio input devices (microphones) detected by FFmpeg.
+pub fn list_mics() -> Vec<String> {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let Ok(output) = out else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&output.stderr);
+    let mut mics = Vec::new();
+    for line in text.lines() {
+        if !line.contains("(audio)") {
+            continue;
+        }
+        if let Some(start) = line.find('"') {
+            if let Some(end) = line[start + 1..].find('"') {
+                mics.push(line[start + 1..start + 1 + end].to_string());
+            }
+        }
+    }
+    mics
+}
+
 fn ffmpeg_available() -> bool {
     Command::new("ffmpeg")
         .arg("-version")
@@ -117,36 +141,88 @@ fn ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
+pub fn take_screenshot(
+    path: &PathBuf,
+    output_idx: usize,
+    region: Option<(u32, u32, u32, u32)>,
+) -> Result<(), String> {
+    let graph = if let Some((x, y, w, h)) = region {
+        let ew = (w & !1).max(2);
+        let eh = (h & !1).max(2);
+        format!(
+            "ddagrab=output_idx={output_idx}:framerate=30:video_size={ew}x{eh}:offset_x={x}:offset_y={y}:draw_mouse=1:output_fmt=bgra:allow_fallback=0"
+        )
+    } else {
+        format!(
+            "ddagrab=output_idx={output_idx}:framerate=30:draw_mouse=1:output_fmt=bgra:allow_fallback=0"
+        )
+    };
+    let out = Command::new("ffmpeg")
+        .args([
+            "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", &graph,
+            "-vf", "hwdownload,format=bgra",
+            "-frames:v", "1", "-pix_fmt", "rgb24", "-y",
+        ])
+        .arg(path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("FFmpeg not available for screenshot: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 fn start_ffmpeg_ddagrab(
     path: &PathBuf,
     output_idx: usize,
     fps: u32,
     show_cursor: bool,
+    region: Option<(u32, u32, u32, u32)>,
+    mic_device: Option<&str>,
 ) -> Result<Child, String> {
-    let graph = format!(
-        "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse={}:output_fmt=bgra:allow_fallback=0",
-        u8::from(show_cursor)
-    );
-    let vf = "format=yuv444p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+    let graph = if let Some((x, y, w, h)) = region {
+        let ew = (w & !1).max(2);
+        let eh = (h & !1).max(2);
+        format!(
+            "ddagrab=output_idx={output_idx}:framerate={fps}:video_size={ew}x{eh}:offset_x={x}:offset_y={y}:draw_mouse={}:output_fmt=bgra:allow_fallback=0",
+            u8::from(show_cursor)
+        )
+    } else {
+        format!(
+            "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse={}:output_fmt=bgra:allow_fallback=0",
+            u8::from(show_cursor)
+        )
+    };
+    let vf = "hwdownload,format=bgra,format=yuv444p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
     let preset = if fps <= 30 { "fast" } else { "veryfast" };
-    Command::new("ffmpeg")
-        .args([
-            "-hide_banner", "-loglevel", "error",
-            "-f", "lavfi", "-i", &graph,
-            "-vf", vf,
-            "-c:v", "libx264", "-preset", preset, "-crf", "10",
-            "-x264-params", "no-deblock=1:aq-mode=2:colorprim=bt709:transfer=bt709:colormatrix=bt709",
-            "-colorspace", "bt709", "-color_primaries", "bt709",
-            "-color_trc", "bt709", "-color_range", "tv",
-            "-pix_fmt", "yuv444p", "-movflags", "+faststart", "-y",
-        ])
+
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &graph]);
+    if let Some(mic) = mic_device {
+        let input = format!("audio={mic}");
+        cmd.args(["-f", "dshow", "-i", &input]);
+    }
+    cmd.args([
+        "-vf", vf,
+        "-c:v", "libx264", "-preset", preset, "-crf", "10",
+        "-x264-params", "no-deblock=1:aq-mode=2:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+        "-colorspace", "bt709", "-color_primaries", "bt709",
+        "-color_trc", "bt709", "-color_range", "tv",
+        "-pix_fmt", "yuv444p",
+    ]);
+    if mic_device.is_some() {
+        cmd.args(["-c:a", "aac", "-b:a", "192k", "-ar", "48000"]);
+    }
+    cmd.args(["-movflags", "+faststart", "-y"])
         .arg(path)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed to start ffmpeg: {e}"))
+        .stderr(Stdio::null());
+
+    cmd.spawn().map_err(|e| format!("Failed to start ffmpeg: {e}"))
 }
 
 fn compute_bitrate(width: u32, height: u32, fps: u32, quality: &str) -> u32 {
@@ -183,14 +259,18 @@ impl Recording {
         quality: &str,
         target: &str,
         show_cursor: bool,
+        region: Option<(u32, u32, u32, u32)>,
+        mic_device: Option<&str>,
     ) -> Result<Self, String> {
         let fps = fps.clamp(24, 360);
 
-        if quality == "sharp444" && !target.starts_with("window:") && ffmpeg_available() {
+        if (quality == "sharp444" || region.is_some() || mic_device.is_some())
+            && !target.starts_with("window:")
+            && ffmpeg_available()
+        {
             let idx: usize = target.strip_prefix("monitor:").and_then(|s| s.parse().ok()).unwrap_or(0);
-            if let Ok(child) = start_ffmpeg_ddagrab(&path, idx, fps, show_cursor) {
-                return Ok(Self { backend: Backend::Ffmpeg { child }, path });
-            }
+            let child = start_ffmpeg_ddagrab(&path, idx, fps, show_cursor, region, mic_device)?;
+            return Ok(Self { backend: Backend::Ffmpeg { child }, path });
         }
 
         let cursor = if show_cursor {
@@ -247,6 +327,14 @@ impl Recording {
         if let Backend::Wgc { paused: flag, .. } = &self.backend {
             flag.store(paused, Ordering::Relaxed);
         }
+    }
+
+    pub fn supports_pause(&self) -> bool {
+        matches!(self.backend, Backend::Wgc { .. })
+    }
+
+    pub fn file_size(&self) -> u64 {
+        std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
     }
 
     /// Stops capture, finishes the MP4 and returns the number of frames written.

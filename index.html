@@ -3,16 +3,17 @@
 <style>
   *{box-sizing:border-box}
   body{margin:0;padding:18px;background:#101218;color:#f5f5f7;font:13.5px "Segoe UI",sans-serif}
-  h2{margin:0 0 14px;font-size:17px;font-weight:600;display:flex;align-items:center;justify-content:space-between}
+  h2{margin:0 0 12px;font-size:17px;font-weight:600;display:flex;align-items:center;justify-content:space-between}
   .card{background:#181b24;border:1px solid #262b38;border-radius:14px;padding:14px;margin-bottom:12px}
   .row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
   .row:last-child{margin-bottom:0}
   label{color:#a8b0c3;font-size:12.5px;min-width:74px}
   select,button{font:inherit;border:0;border-radius:10px;padding:8px 12px;background:#252a38;color:#fff;cursor:pointer}
   select{flex:1;min-width:0}
-  button{border-radius:999px;padding:9px 18px;font-weight:600}
+  button{border-radius:999px;padding:9px 16px;font-weight:600}
   button:disabled{opacity:.5;cursor:not-allowed}
   .btn-rec{background:#ff453a;flex:1}
+  .btn-shot{background:#0a84ff}
   .btn-sec{background:#2c313f}
   .btn-pause{background:#ff9f0a;color:#101218}
   .actions{display:flex;gap:8px;align-items:center}
@@ -24,12 +25,26 @@
   body.recording .bar{display:flex}
   .dot{width:10px;height:10px;border-radius:50%;background:#ff453a;flex-shrink:0}
   .dot.paused{background:#ff9f0a}
-  #clock{font-size:18px;font-weight:700;font-variant-numeric:tabular-nums;min-width:56px}
+  #clock{font-size:17px;font-weight:700;font-variant-numeric:tabular-nums;min-width:52px}
+  #mb{color:#98a0b3;font-size:12px;font-variant-numeric:tabular-nums;min-width:62px}
+  body.region-mode{padding:0;background:rgba(0,0,0,0.28);overflow:hidden;user-select:none;cursor:crosshair}
+  body.region-mode .setup,body.region-mode .bar{display:none}
+  #region-overlay{display:none;position:fixed;inset:0}
+  body.region-mode #region-overlay{display:block}
+  #region-box{position:fixed;border:2px solid #0a84ff;background:rgba(10,132,255,0.16);display:none}
+  #region-hint{position:fixed;top:16px;left:50%;transform:translateX(-50%);background:#101218;color:#fff;padding:7px 14px;border-radius:999px;font-size:12.5px}
 </style></head><body>
 <div class="setup">
   <h2><span>Pro Recorder</span><button id="refresh" class="btn-sec" style="padding:5px 11px;font-size:12px">Refresh</button></h2>
   <div class="card">
     <div class="row"><label for="target">Capture</label><select id="target"></select></div>
+    <div class="row"><label>Region</label>
+      <div style="display:flex;gap:6px;flex:1;align-items:center">
+        <span id="region-label" style="flex:1;color:#d6dce8;font-size:12.5px">Full screen</span>
+        <button id="pick-region" class="btn-sec" style="padding:6px 12px;font-size:12px">Select Area</button>
+        <button id="clear-region" class="btn-sec" style="padding:6px 10px;font-size:12px;display:none">Reset</button>
+      </div>
+    </div>
     <div class="row"><label for="fps">FPS</label>
       <select id="fps"><option>30</option><option selected>60</option><option>120</option><option>240</option></select>
     </div>
@@ -41,20 +56,28 @@
         <option value="standard">GPU Standard (Smaller file)</option>
       </select>
     </div>
+    <div class="row"><label for="mic">Mic Audio</label><select id="mic"><option value="">Off (No microphone)</option></select></div>
     <div class="row"><label></label><label class="chk"><input type="checkbox" id="cursor" checked> Show mouse cursor</label></div>
   </div>
   <div class="actions">
     <button id="start" class="btn-rec">Start recording</button>
-    <button id="folder" class="btn-sec">Open folder</button>
+    <button id="shot" class="btn-shot">Screenshot</button>
+    <button id="folder" class="btn-sec">Folder</button>
   </div>
-  <div id="status">Hardware GPU capture ready (video-only). Floating bar hides automatically during recording.</div>
+  <div id="status">Ready. Sharp 4:4:4 uses exact BT.709 colour; floating bar hides during capture.</div>
 </div>
 
 <div class="bar">
   <span id="dot" class="dot"></span>
   <span id="clock">00:00</span>
+  <span id="mb">0.0 MB</span>
   <button id="pause" class="btn-pause">Pause</button>
   <button id="stop" class="btn-rec" style="flex:0 0 auto">Stop</button>
+</div>
+
+<div id="region-overlay">
+  <div id="region-hint">Drag to select area · Press Esc to cancel</div>
+  <div id="region-box"></div>
 </div>
 <script type="module" src="/src/main.ts"></script>
 </body></html>
