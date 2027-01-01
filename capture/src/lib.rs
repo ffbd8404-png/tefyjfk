@@ -471,7 +471,7 @@ fn start_ffmpeg_ddagrab(
         let speed = if fps <= 30 { "fast" } else { "veryfast" };
         cmd.args([
             "-vf", &filters.join(","),
-            "-c:v", "libx264", "-preset", speed, "-crf", "14",
+            "-c:v", "libx264", "-preset", speed, "-crf", "8",
             "-x264-params", "no-deblock=1:aq-mode=2:colorprim=bt709:transfer=bt709:colormatrix=bt709",
             "-colorspace", "bt709", "-color_primaries", "bt709",
             "-color_trc", "bt709", "-color_range", "tv",

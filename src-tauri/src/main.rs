@@ -41,21 +41,24 @@ fn set_window_mode(app: tauri::AppHandle, mode: String) {
     if let Some(win) = app.get_webview_window("main") {
         match mode.as_str() {
             "bar" => {
+                let _ = win.set_fullscreen(false);
                 let _ = win.set_always_on_top(true);
                 let _ = win.set_content_protected(true);
                 let _ = win.set_size(LogicalSize::new(600.0, 74.0));
             }
             "viewer" => {
+                let _ = win.set_fullscreen(false);
                 let _ = win.set_always_on_top(false);
                 let _ = win.set_content_protected(false);
                 let _ = win.set_size(LogicalSize::new(800.0, 640.0));
             }
             "region" => {
-                let _ = win.set_always_on_top(false);
+                let _ = win.set_always_on_top(true);
                 let _ = win.set_content_protected(false);
-                let _ = win.set_size(LogicalSize::new(880.0, 600.0));
+                let _ = win.set_fullscreen(true);
             }
             _ => {
+                let _ = win.set_fullscreen(false);
                 let _ = win.set_always_on_top(false);
                 let _ = win.set_content_protected(false);
                 let _ = win.set_size(LogicalSize::new(780.0, 520.0));

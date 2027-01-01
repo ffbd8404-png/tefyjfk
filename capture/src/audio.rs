@@ -1,4 +1,4 @@
-//! WASAPI System Sound (loopback) and Microphone capture into 32-bit float WAV files.
+//! WASAPI System Sound (loopback) and Microphone capture into WAV files.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -13,19 +13,25 @@ use wasapi::{
     get_default_device, initialize_mta, Direction, SampleType, ShareMode, WaveFormat,
 };
 
-fn write_float_wav_header(file: &mut File, channels: u16, sample_rate: u32) -> std::io::Result<()> {
-    let block_align = channels * 4;
+fn write_wav_header(
+    file: &mut File,
+    format_tag: u16,
+    channels: u16,
+    sample_rate: u32,
+    bits: u16,
+) -> std::io::Result<()> {
+    let block_align = channels * (bits / 8);
     let byte_rate = sample_rate * u32::from(block_align);
     file.write_all(b"RIFF")?;
     file.write_all(&0u32.to_le_bytes())?;
     file.write_all(b"WAVEfmt ")?;
     file.write_all(&16u32.to_le_bytes())?;
-    file.write_all(&3u16.to_le_bytes())?; // IEEE float
+    file.write_all(&format_tag.to_le_bytes())?;
     file.write_all(&channels.to_le_bytes())?;
     file.write_all(&sample_rate.to_le_bytes())?;
     file.write_all(&byte_rate.to_le_bytes())?;
     file.write_all(&block_align.to_le_bytes())?;
-    file.write_all(&32u16.to_le_bytes())?;
+    file.write_all(&bits.to_le_bytes())?;
     file.write_all(b"data")?;
     file.write_all(&0u32.to_le_bytes())?;
     Ok(())
@@ -41,6 +47,38 @@ fn finalize_wav_header(file: &mut File, data_bytes: u32) {
     let _ = file.flush();
 }
 
+/// Keeps the Windows audio engine rendering silent packets so WASAPI loopback
+/// never stalls when no application is playing sound.
+fn start_silent_render(stop: Arc<AtomicBool>) -> Option<JoinHandle<()>> {
+    let dev = get_default_device(&Direction::Render).ok()?;
+    let mut client = dev.get_iaudioclient().ok()?;
+    let fmt = client.get_mixformat().ok()?;
+    client.initialize_client(&fmt, 200_000, &Direction::Render, &ShareMode::Shared, false).ok()?;
+    let render = client.get_audiorenderclient().ok()?;
+    let buf_frames = client.get_bufferframecount().ok()? as usize;
+    let align = usize::from(fmt.get_nchannels()) * usize::from(fmt.get_bitspersample() / 8);
+    let silence = vec![0u8; buf_frames * align];
+    let _ = render.write_to_device(buf_frames, &silence, None);
+    client.start_stream().ok()?;
+
+    Some(thread::spawn(move || {
+        let _ = initialize_mta();
+        while !stop.load(Ordering::Relaxed) {
+            if let Ok(pad) = client.get_current_padding() {
+                let avail = buf_frames.saturating_sub(pad as usize);
+                if avail > 0 {
+                    let bytes = avail * align;
+                    if bytes <= silence.len() {
+                        let _ = render.write_to_device(avail, &silence[..bytes], None);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = client.stop_stream();
+    }))
+}
+
 fn spawn_capture_thread(
     device_dir: Direction,
     path: PathBuf,
@@ -48,14 +86,28 @@ fn spawn_capture_thread(
 ) -> JoinHandle<Option<PathBuf>> {
     thread::spawn(move || {
         let _ = initialize_mta();
+        let is_loopback = matches!(device_dir, Direction::Render);
+        let silence_handle = if is_loopback {
+            start_silent_render(stop.clone())
+        } else {
+            None
+        };
+
         let device = get_default_device(&device_dir).ok()?;
         let mut client = device.get_iaudioclient().ok()?;
-        let fmt = WaveFormat::new(32, 32, &SampleType::Float, 48000, 2, None);
-        // Loopback uses Direction::Render for device lookup and Direction::Capture on initialize_client.
-        client.initialize_client(&fmt, 200_000, &Direction::Capture, &ShareMode::Shared, true).ok()?;
+        let fmt: WaveFormat = client.get_mixformat().ok()?;
+        let channels = fmt.get_nchannels();
+        let rate = fmt.get_samplespersec();
+        let bits = fmt.get_bitspersample();
+        let tag = match fmt.get_subformat() {
+            Ok(SampleType::Float) => 3u16,
+            _ => 1u16,
+        };
+
+        client.initialize_client(&fmt, 200_000, &Direction::Capture, &ShareMode::Shared, false).ok()?;
         let capture = client.get_audiocaptureclient().ok()?;
         let mut file = File::create(&path).ok()?;
-        write_float_wav_header(&mut file, 2, 48000).ok()?;
+        write_wav_header(&mut file, tag, channels, rate, bits).ok()?;
         client.start_stream().ok()?;
 
         let mut deque: VecDeque<u8> = VecDeque::with_capacity(48000 * 8);
@@ -76,6 +128,9 @@ fn spawn_capture_thread(
         }
 
         let _ = client.stop_stream();
+        if let Some(sh) = silence_handle {
+            let _ = sh.join();
+        }
         finalize_wav_header(&mut file, total_bytes);
         if total_bytes > 0 {
             Some(path)
