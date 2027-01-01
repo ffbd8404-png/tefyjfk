@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use capture::{
     capture_preview_data_url, compress_video, copy_image_to_clipboard, ffmpeg_available,
     list_audio_inputs, list_displays_and_windows, list_media_files, load_png_info,
-    render_4x_png, take_screenshot as capture_screenshot, trim_video, youtube_copy, Recording,
+    render_4x_png, take_screenshot as capture_screenshot, trim_video, window_region,
+    youtube_copy, Recording,
 };
 use tauri::{LogicalSize, Manager, State};
 
@@ -68,7 +69,7 @@ fn preview_screen(app: tauri::AppHandle, target: String) -> Result<(u32, u32, St
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }
-    std::thread::sleep(std::time::Duration::from_millis(220));
+    std::thread::sleep(std::time::Duration::from_millis(420));
     let idx: usize = target.strip_prefix("monitor:").and_then(|s| s.parse().ok()).unwrap_or(0);
     let res = capture_preview_data_url(idx);
     if let Some(win) = app.get_webview_window("main") {
@@ -193,12 +194,17 @@ fn take_screenshot(
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }
-    std::thread::sleep(std::time::Duration::from_millis(220));
+    std::thread::sleep(std::time::Duration::from_millis(420));
     let folder = recordings_dir(&app)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
     let path = folder.join(format!("shot_{stamp}.png"));
     let idx: usize = target.strip_prefix("monitor:").and_then(|s| s.parse().ok()).unwrap_or(0);
-    let res = capture_screenshot(&path, idx, region);
+    let effective_region = if let Some(title) = target.strip_prefix("window:") {
+        Some(window_region(title)?)
+    } else {
+        region
+    };
+    let res = capture_screenshot(&path, idx, effective_region);
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.set_focus();

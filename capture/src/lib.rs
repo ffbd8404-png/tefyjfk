@@ -119,7 +119,9 @@ pub fn list_displays_and_windows() -> (Vec<(String, String)>, Vec<(String, Strin
             if width < 64 || height < 64 {
                 continue;
             }
-            windows.push((format!("window:{trimmed}"), format!("{trimmed} ({width}×{height})")));
+            let short: String = trimmed.chars().take(42).collect();
+            let suffix = if trimmed.chars().count() > 42 { "…" } else { "" };
+            windows.push((format!("window:{trimmed}"), format!("{short}{suffix} ({width}×{height})")));
         }
     }
     (displays, windows)
@@ -203,6 +205,20 @@ pub fn load_png_info(path: &Path) -> Result<(u32, u32, u64, String), String> {
     let (w, h) = png_dimensions(&bytes).unwrap_or((0, 0));
     let data_url = format!("data:image/png;base64,{}", to_base64(&bytes));
     Ok((w, h, size, data_url))
+}
+
+pub fn window_region(title: &str) -> Result<(u32, u32, u32, u32), String> {
+    let win = Window::enumerate()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|w| w.title().unwrap_or_default().trim() == title)
+        .ok_or_else(|| format!("Window not found: {title}"))?;
+    let r = win.rect().map_err(|e| e.to_string())?;
+    let x = r.left.max(0) as u32;
+    let y = r.top.max(0) as u32;
+    let w = ((r.right - r.left).max(2) as u32) & !1;
+    let h = ((r.bottom - r.top).max(2) as u32) & !1;
+    Ok((x, y, w, h))
 }
 
 pub fn take_screenshot(

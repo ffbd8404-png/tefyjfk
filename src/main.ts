@@ -77,9 +77,7 @@ function updateSummary(): void {
   summaryEl.innerHTML = `${srcName}, ${fpsName}, ${preName}<br>Color ${state.color === "444" ? "4:4:4" : "4:2:0"} · Compress ${state.compress} · YT ${state.yt === "2160" ? "4K" : "1440p"}`;
 }
 
-bindSegmented("seg-source", "source", (v) => {
-  if (v === "region" && !state.region) void openPicker();
-});
+bindSegmented("seg-source", "source");
 bindSegmented("seg-fps", "fps");
 bindSegmented("seg-preset", "preset");
 bindSegmented("seg-color", "color");
@@ -156,6 +154,7 @@ let pickImg: HTMLImageElement | null = null;
 let pickScreenW = 1600;
 let pickScreenH = 900;
 let pickDrag: { sx: number; sy: number; cx: number; cy: number } | null = null;
+let pendingAfterPick: ((reg: [number, number, number, number]) => Promise<void>) | null = null;
 
 function drawPicker(): void {
   const ctx = pickCanvas.getContext("2d");
@@ -190,8 +189,9 @@ function drawPicker(): void {
   }
 }
 
-async function openPicker(): Promise<void> {
+async function openPicker(onPicked: (reg: [number, number, number, number]) => Promise<void>): Promise<void> {
   try {
+    pendingAfterPick = onPicked;
     const [w, h, dataUrl] = await invoke<[number, number, string]>("preview_screen", {
       target: selDisplay.value || "monitor:0",
     });
@@ -205,6 +205,7 @@ async function openPicker(): Promise<void> {
     };
     pickImg.src = dataUrl;
   } catch (e) {
+    pendingAfterPick = null;
     statusEl.textContent = `Region preview error: ${e}`;
   }
 }
@@ -212,6 +213,7 @@ async function openPicker(): Promise<void> {
 function closePicker(): void {
   document.body.classList.remove("picker-mode");
   pickDrag = null;
+  pendingAfterPick = null;
   void invoke("set_window_mode", { mode: "main" });
 }
 
@@ -237,11 +239,13 @@ pickCanvas.addEventListener("mouseup", () => {
   const ry = Math.round((y / pickCanvas.height) * pickScreenH);
   const rw = Math.round((w / pickCanvas.width) * pickScreenW) & ~1;
   const rh = Math.round((h / pickCanvas.height) * pickScreenH) & ~1;
+  const cb = pendingAfterPick;
   closePicker();
   if (rw >= 32 && rh >= 32) {
     state.region = [rx, ry, rw, rh];
     updateSummary();
     statusEl.textContent = `Region set: ${rw}×${rh} at (${rx}, ${ry})`;
+    if (cb) void cb(state.region);
   }
 });
 pickCancel.onclick = closePicker;
@@ -352,19 +356,29 @@ el("shot-4x").onclick = async () => {
   b.disabled = false;
 };
 
-btnShot.onclick = async () => {
+async function doScreenshot(reg: [number, number, number, number] | null): Promise<void> {
   btnShot.disabled = true;
   try {
-    const reg = state.source === "region" ? state.region : null;
+    const target = state.source === "window"
+      ? (selWindow.value || "monitor:0")
+      : (selDisplay.value || "monitor:0");
     const [path, w, h, size, copied, dataUrl] = await invoke<[string, number, number, number, boolean, string]>(
       "take_screenshot",
-      { target: selDisplay.value || "monitor:0", region: reg },
+      { target, region: reg },
     );
     showShotViewer(path, w, h, size, dataUrl, copied ? "Screenshot captured & copied" : "Screenshot captured");
   } catch (e) {
     statusEl.textContent = `Screenshot error: ${e}`;
   }
   btnShot.disabled = false;
+}
+
+btnShot.onclick = () => {
+  if (state.source === "region") {
+    void openPicker(async (reg) => { await doScreenshot(reg); });
+  } else {
+    void doScreenshot(null);
+  }
 };
 
 btnShots.onclick = async () => {
@@ -490,13 +504,12 @@ async function pollTelemetry(): Promise<void> {
 
 hideBarBtn.onclick = () => void invoke("hide_bar");
 
-btnRecord.onclick = async () => {
+async function doRecord(reg: [number, number, number, number] | null): Promise<void> {
   btnRecord.disabled = true;
   try {
     const target = state.source === "window"
       ? (selWindow.value || "monitor:0")
       : (selDisplay.value || "monitor:0");
-    const region = state.source === "region" ? state.region : null;
     const fpsNum = state.fps === "auto" ? 30 : Number(state.fps);
     targetFpsNum = fpsNum;
     const mic = state.micAudio ? (selMic.value || null) : null;
@@ -508,7 +521,7 @@ btnRecord.onclick = async () => {
       target,
       brightness: state.brightness,
       contrast: state.contrast,
-      region,
+      region: reg,
       micDevice: mic,
     });
     activeMs = 0;
@@ -520,7 +533,7 @@ btnRecord.onclick = async () => {
     clockEl.textContent = "00:00";
     mbEl.textContent = "0.0 MB";
     barFpsEl.textContent = `${fpsNum} fps`;
-    barSysEl.textContent = "CPU --% · --°C";
+    barSysEl.textContent = "CPU --%";
     timer = window.setInterval(() => void tick(), 500);
     void pollTelemetry();
     telemetryTimer = window.setInterval(() => void pollTelemetry(), 2500);
@@ -530,6 +543,14 @@ btnRecord.onclick = async () => {
     statusEl.textContent = `Error: ${e}`;
   }
   btnRecord.disabled = false;
+}
+
+btnRecord.onclick = () => {
+  if (state.source === "region") {
+    void openPicker(async (reg) => { await doRecord(reg); });
+  } else {
+    void doRecord(null);
+  }
 };
 
 pauseBtn.onclick = async () => {
