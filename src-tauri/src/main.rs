@@ -1,13 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use capture::{
-    capture_preview_data_url, copy_image_to_clipboard, list_mics as capture_mics,
-    list_targets as capture_targets, render_4x_png, take_screenshot as capture_screenshot,
-    Recording,
+    capture_preview_data_url, compress_video, copy_image_to_clipboard, ffmpeg_available,
+    list_audio_inputs, list_displays_and_windows, list_media_files, load_png_info,
+    render_4x_png, take_screenshot as capture_screenshot, trim_video, youtube_copy, Recording,
 };
 use tauri::{LogicalSize, Manager, State};
 
@@ -21,13 +21,18 @@ fn recordings_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-fn list_targets() -> Vec<(String, String)> {
-    capture_targets()
+fn get_env_info() -> (Vec<(String, String)>, Vec<(String, String)>, Vec<String>, bool) {
+    let (displays, windows) = list_displays_and_windows();
+    let mics = list_audio_inputs();
+    let has_ffmpeg = ffmpeg_available();
+    (displays, windows, mics, has_ffmpeg)
 }
 
 #[tauri::command]
-fn list_mics() -> Vec<String> {
-    capture_mics()
+fn list_files(app: tauri::AppHandle, kind: String) -> Result<Vec<(String, String, u64)>, String> {
+    let folder = recordings_dir(&app)?;
+    let exts: &[&str] = if kind == "shots" { &["png", "webp"] } else { &["mp4", "mkv"] };
+    Ok(list_media_files(&folder, exts))
 }
 
 #[tauri::command]
@@ -42,7 +47,7 @@ fn set_window_mode(app: tauri::AppHandle, mode: String) {
             "viewer" => {
                 let _ = win.set_always_on_top(false);
                 let _ = win.set_content_protected(false);
-                let _ = win.set_size(LogicalSize::new(780.0, 620.0));
+                let _ = win.set_size(LogicalSize::new(800.0, 640.0));
             }
             "region" => {
                 let _ = win.set_always_on_top(false);
@@ -52,7 +57,7 @@ fn set_window_mode(app: tauri::AppHandle, mode: String) {
             _ => {
                 let _ = win.set_always_on_top(false);
                 let _ = win.set_content_protected(false);
-                let _ = win.set_size(LogicalSize::new(500.0, 520.0));
+                let _ = win.set_size(LogicalSize::new(780.0, 520.0));
             }
         }
     }
@@ -65,13 +70,16 @@ fn preview_screen(target: String) -> Result<(u32, u32, String), String> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn start(
     app: tauri::AppHandle,
     session: State<Session>,
     fps: u32,
-    quality: String,
+    preset: String,
+    color_mode: String,
     target: String,
-    show_cursor: bool,
+    brightness: i32,
+    contrast: i32,
     region: Option<(u32, u32, u32, u32)>,
     mic_device: Option<String>,
 ) -> Result<(String, bool), String> {
@@ -81,9 +89,10 @@ fn start(
     }
     let folder = recordings_dir(&app)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
-    let path = folder.join(format!("rs_{stamp}.mp4"));
+    let ext = if preset == "lossless" { "mkv" } else { "mp4" };
+    let path = folder.join(format!("rs_{stamp}.{ext}"));
     let recording = Recording::start(
-        path, fps, &quality, &target, show_cursor, region, mic_device.as_deref(),
+        path, fps, &preset, &color_mode, &target, brightness, contrast, region, mic_device.as_deref(),
     )?;
     let shown = recording.path.display().to_string();
     let can_pause = recording.supports_pause();
@@ -135,6 +144,11 @@ fn take_screenshot(
 }
 
 #[tauri::command]
+fn load_screenshot(path: String) -> Result<(u32, u32, u64, String), String> {
+    load_png_info(Path::new(&path))
+}
+
+#[tauri::command]
 fn copy_screenshot(path: String) -> bool {
     copy_image_to_clipboard(Path::new(&path))
 }
@@ -142,6 +156,24 @@ fn copy_screenshot(path: String) -> bool {
 #[tauri::command]
 fn render_4x(path: String) -> Result<String, String> {
     let out = render_4x_png(Path::new(&path))?;
+    Ok(out.display().to_string())
+}
+
+#[tauri::command]
+fn run_trim(path: String, start_sec: f64, end_sec: f64) -> Result<String, String> {
+    let out = trim_video(Path::new(&path), start_sec, end_sec)?;
+    Ok(out.display().to_string())
+}
+
+#[tauri::command]
+fn run_compress(path: String, level: String) -> Result<String, String> {
+    let out = compress_video(Path::new(&path), &level)?;
+    Ok(out.display().to_string())
+}
+
+#[tauri::command]
+fn run_youtube(path: String, height: u32) -> Result<String, String> {
+    let out = youtube_copy(Path::new(&path), height)?;
     Ok(out.display().to_string())
 }
 
@@ -164,14 +196,12 @@ fn open_folder(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-use std::path::Path;
-
 fn main() {
     tauri::Builder::default()
         .manage(Session::default())
         .invoke_handler(tauri::generate_handler![
-            list_targets,
-            list_mics,
+            get_env_info,
+            list_files,
             set_window_mode,
             preview_screen,
             start,
@@ -179,8 +209,12 @@ fn main() {
             set_paused,
             stop,
             take_screenshot,
+            load_screenshot,
             copy_screenshot,
             render_4x,
+            run_trim,
+            run_compress,
+            run_youtube,
             open_file,
             open_folder,
         ])

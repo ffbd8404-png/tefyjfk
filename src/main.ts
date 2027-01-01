@@ -2,102 +2,151 @@ import { invoke } from "@tauri-apps/api/core";
 
 const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
-const targetEl = el<HTMLSelectElement>("target");
-const fpsEl = el<HTMLSelectElement>("fps");
-const qualityEl = el<HTMLSelectElement>("quality");
-const micEl = el<HTMLSelectElement>("mic");
-const cursorEl = el<HTMLInputElement>("cursor");
-const startBtn = el<HTMLButtonElement>("start");
-const shotBtn = el<HTMLButtonElement>("shot");
-const refreshBtn = el<HTMLButtonElement>("refresh");
-const folderBtn = el<HTMLButtonElement>("folder");
-const pickRegionBtn = el<HTMLButtonElement>("pick-region");
-const clearRegionBtn = el<HTMLButtonElement>("clear-region");
-const regionLabel = el("region-label");
-const pauseBtn = el<HTMLButtonElement>("pause");
-const stopBtn = el<HTMLButtonElement>("stop");
+const state = {
+  source: "full",
+  fps: "60",
+  preset: "sharp",
+  color: "444",
+  compress: "small",
+  yt: "2160",
+  sysAudio: false,
+  micAudio: false,
+  brightness: 0,
+  contrast: 0,
+  region: null as [number, number, number, number] | null,
+};
+
+const selDisplay = el<HTMLSelectElement>("sel-display");
+const selWindow = el<HTMLSelectElement>("sel-window");
+const selMic = el<HTMLSelectElement>("sel-mic");
+const micRow = el("mic-row");
+const summaryEl = el("summary");
 const statusEl = el("status");
+const rngBright = el<HTMLInputElement>("rng-bright");
+const rngContrast = el<HTMLInputElement>("rng-contrast");
+const valBright = el("val-bright");
+const valContrast = el("val-contrast");
+
+const btnRecord = el<HTMLButtonElement>("btn-record");
+const btnShot = el<HTMLButtonElement>("btn-shot");
+const btnTrim = el<HTMLButtonElement>("btn-trim");
+const btnCompress = el<HTMLButtonElement>("btn-compress");
+const btnYoutube = el<HTMLButtonElement>("btn-youtube");
+const btnShots = el<HTMLButtonElement>("btn-shots");
+
 const clockEl = el("clock");
 const mbEl = el("mb");
 const dotEl = el("dot");
+const pauseBtn = el<HTMLButtonElement>("pause");
+const stopBtn = el<HTMLButtonElement>("stop");
 
-// Region picker elements
-const pickCanvas = el<HTMLCanvasElement>("pick-canvas");
-const pickCancel = el<HTMLButtonElement>("pick-cancel");
-const pickInfo = el("pick-info");
-
-// Screenshot viewer elements
-const shotCanvas = el<HTMLCanvasElement>("shot-canvas");
-const shotTitle = el("shot-title");
-const shotMeta = el("shot-meta");
-const shotPathEl = el("shot-path");
-const shotBack = el<HTMLButtonElement>("shot-back");
-const shotCopyBtn = el<HTMLButtonElement>("shot-copy");
-const shotOpenBtn = el<HTMLButtonElement>("shot-open");
-const shotFolderBtn = el<HTMLButtonElement>("shot-folder");
-const shot4xBtn = el<HTMLButtonElement>("shot-4x");
-const zOut = el<HTMLButtonElement>("z-out");
-const zFit = el<HTMLButtonElement>("z-fit");
-const z100 = el<HTMLButtonElement>("z-100");
-const zIn = el<HTMLButtonElement>("z-in");
-const zMode = el<HTMLButtonElement>("z-mode");
-const zLabel = el("z-label");
-
-let selectedRegion: [number, number, number, number] | null = null;
 let activeMs = 0;
 let lastTick = 0;
 let timer: number | undefined;
 let paused = false;
+let hasFfmpeg = false;
+let availableMics: string[] = [];
 
-function formatTime(ms: number): string {
-  const s = Math.floor(ms / 1000);
-  return [Math.floor(s / 60), s % 60].map((n) => String(n).padStart(2, "0")).join(":");
+function bindSegmented(id: string, key: keyof typeof state, onChange?: (v: string) => void): void {
+  const wrap = el(id);
+  wrap.querySelectorAll("button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      wrap.querySelectorAll("button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const val = btn.dataset.v || "";
+      (state[key] as string) = val;
+      updateSummary();
+      if (onChange) onChange(val);
+    });
+  });
 }
 
-async function tick(): Promise<void> {
-  const now = Date.now();
-  if (!paused) activeMs += now - lastTick;
-  lastTick = now;
-  clockEl.textContent = formatTime(activeMs);
-  try {
-    const bytes = await invoke<number>("recording_stats");
-    mbEl.textContent = `${(bytes / 1_048_576).toFixed(1)} MB`;
-  } catch {
-    // ignore transient error
+function updateSummary(): void {
+  const srcName = state.source === "full"
+    ? "Full screen"
+    : state.source === "region"
+      ? (state.region ? `Region ${state.region[2]}×${state.region[3]}` : "Region")
+      : "Window";
+  const fpsName = state.fps === "auto" ? "Auto" : `${state.fps} fps`;
+  const preName = state.preset === "gpu" ? "GPU" : state.preset === "lossless" ? "Lossless" : "Sharp text";
+  summaryEl.innerHTML = `${srcName}, ${fpsName}, ${preName}<br>Color ${state.color === "444" ? "4:4:4" : "4:2:0"} · Compress ${state.compress} · YT ${state.yt === "2160" ? "4K" : "1440p"}`;
+}
+
+bindSegmented("seg-source", "source", (v) => {
+  if (v === "region" && !state.region) void openPicker();
+});
+bindSegmented("seg-fps", "fps");
+bindSegmented("seg-preset", "preset");
+bindSegmented("seg-color", "color");
+bindSegmented("seg-compress", "compress");
+bindSegmented("seg-yt", "yt");
+
+el("tog-sys").onclick = () => {
+  state.sysAudio = !state.sysAudio;
+  el("sw-sys").classList.toggle("on", state.sysAudio);
+  el("sys-txt").textContent = state.sysAudio ? "On" : "Off";
+  el("sys-txt").style.color = state.sysAudio ? "#30d158" : "#98a0b3";
+  if (state.sysAudio && !availableMics.some((m) => m.toLowerCase().includes("stereo mix"))) {
+    statusEl.textContent = "Note: System sound requires 'Stereo Mix' enabled in Windows Sound Settings.";
   }
-}
+};
 
-async function loadDevices(): Promise<void> {
-  const prevTarget = targetEl.value;
-  const prevMic = micEl.value;
+el("tog-mic").onclick = () => {
+  state.micAudio = !state.micAudio;
+  el("sw-mic").classList.toggle("on", state.micAudio);
+  el("mic-txt").textContent = state.micAudio ? "On" : "Off";
+  el("mic-txt").style.color = state.micAudio ? "#30d158" : "#98a0b3";
+  micRow.style.display = state.micAudio ? "flex" : "none";
+};
+
+rngBright.oninput = () => {
+  state.brightness = Number(rngBright.value);
+  valBright.textContent = String(state.brightness);
+};
+rngContrast.oninput = () => {
+  state.contrast = Number(rngContrast.value);
+  valContrast.textContent = String(state.contrast);
+};
+
+async function refreshEnv(): Promise<void> {
   try {
-    const [targets, mics] = await Promise.all([
-      invoke<[string, string][]>("list_targets"),
-      invoke<string[]>("list_mics"),
-    ]);
-    targetEl.innerHTML = "";
-    for (const [id, label] of targets) {
-      const opt = document.createElement("option");
-      opt.value = id;
-      opt.textContent = label;
-      targetEl.appendChild(opt);
-    }
-    if (prevTarget && targets.some(([id]) => id === prevTarget)) targetEl.value = prevTarget;
+    const [displays, windows, mics, ff] = await invoke<
+      [[string, string][], [string, string][], string[], boolean]
+    >("get_env_info");
+    hasFfmpeg = ff;
+    availableMics = mics;
 
-    micEl.innerHTML = '<option value="">Off (No microphone)</option>';
+    selDisplay.innerHTML = "";
+    for (const [id, label] of displays) {
+      const o = document.createElement("option");
+      o.value = id;
+      o.textContent = label;
+      selDisplay.appendChild(o);
+    }
+    selWindow.innerHTML = "";
+    for (const [id, label] of windows) {
+      const o = document.createElement("option");
+      o.value = id;
+      o.textContent = label;
+      selWindow.appendChild(o);
+    }
+    selMic.innerHTML = "";
     for (const m of mics) {
-      const opt = document.createElement("option");
-      opt.value = m;
-      opt.textContent = m;
-      micEl.appendChild(opt);
+      const o = document.createElement("option");
+      o.value = m;
+      o.textContent = m;
+      selMic.appendChild(o);
     }
-    if (prevMic && mics.includes(prevMic)) micEl.value = prevMic;
-  } catch (error) {
-    statusEl.textContent = `Device refresh error: ${error}`;
+    statusEl.textContent = `Ready | FFmpeg: ${hasFfmpeg ? "OK (4:4:4 & Exports)" : "Missing"} | Mics: ${mics.length}`;
+  } catch (e) {
+    statusEl.textContent = `Init error: ${e}`;
   }
 }
 
-// ---------------- Freeze-proof In-App Region Picker ----------------
+// ---------------- Region Picker ----------------
+const pickCanvas = el<HTMLCanvasElement>("pick-canvas");
+const pickCancel = el<HTMLButtonElement>("pick-cancel");
+const pickInfo = el("pick-info");
 let pickImg: HTMLImageElement | null = null;
 let pickScreenW = 1600;
 let pickScreenH = 900;
@@ -106,14 +155,12 @@ let pickDrag: { sx: number; sy: number; cx: number; cy: number } | null = null;
 function drawPicker(): void {
   const ctx = pickCanvas.getContext("2d");
   if (!ctx || !pickImg) return;
-  const rect = pickCanvas.getBoundingClientRect();
-  pickCanvas.width = Math.max(1, Math.round(rect.width));
-  pickCanvas.height = Math.max(1, Math.round(rect.height));
-  ctx.clearRect(0, 0, pickCanvas.width, pickCanvas.height);
+  const r = pickCanvas.getBoundingClientRect();
+  pickCanvas.width = Math.max(1, Math.round(r.width));
+  pickCanvas.height = Math.max(1, Math.round(r.height));
   ctx.drawImage(pickImg, 0, 0, pickCanvas.width, pickCanvas.height);
-  ctx.fillStyle = "rgba(0,0,0,0.35)";
+  ctx.fillStyle = "rgba(0,0,0,0.38)";
   ctx.fillRect(0, 0, pickCanvas.width, pickCanvas.height);
-
   if (pickDrag) {
     const x = Math.min(pickDrag.sx, pickDrag.cx);
     const y = Math.min(pickDrag.sy, pickDrag.cy);
@@ -139,10 +186,9 @@ function drawPicker(): void {
 }
 
 async function openPicker(): Promise<void> {
-  pickRegionBtn.disabled = true;
   try {
     const [w, h, dataUrl] = await invoke<[number, number, string]>("preview_screen", {
-      target: targetEl.value || "monitor:0",
+      target: selDisplay.value || "monitor:0",
     });
     pickScreenW = w;
     pickScreenH = h;
@@ -150,15 +196,12 @@ async function openPicker(): Promise<void> {
     pickImg = new Image();
     pickImg.onload = () => {
       document.body.classList.add("picker-mode");
-      void invoke("set_window_mode", { mode: "region" }).then(() => {
-        setTimeout(drawPicker, 50);
-      });
+      void invoke("set_window_mode", { mode: "region" }).then(() => setTimeout(drawPicker, 50));
     };
     pickImg.src = dataUrl;
-  } catch (error) {
-    statusEl.textContent = `Preview error: ${error}`;
+  } catch (e) {
+    statusEl.textContent = `Region preview error: ${e}`;
   }
-  pickRegionBtn.disabled = false;
 }
 
 function closePicker(): void {
@@ -191,9 +234,9 @@ pickCanvas.addEventListener("mouseup", () => {
   const rh = Math.round((h / pickCanvas.height) * pickScreenH) & ~1;
   closePicker();
   if (rw >= 32 && rh >= 32) {
-    selectedRegion = [rx, ry, rw, rh];
-    regionLabel.textContent = `${rw}×${rh} at (${rx}, ${ry})`;
-    clearRegionBtn.style.display = "inline-block";
+    state.region = [rx, ry, rw, rh];
+    updateSummary();
+    statusEl.textContent = `Region set: ${rw}×${rh} at (${rx}, ${ry})`;
   }
 });
 pickCancel.onclick = closePicker;
@@ -201,14 +244,11 @@ window.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && document.body.classList.contains("picker-mode")) closePicker();
 });
 
-pickRegionBtn.onclick = () => void openPicker();
-clearRegionBtn.onclick = () => {
-  selectedRegion = null;
-  regionLabel.textContent = "Full screen";
-  clearRegionBtn.style.display = "none";
-};
-
-// ---------------- In-App Screenshot Viewer ----------------
+// ---------------- Screenshot Viewer ----------------
+const shotCanvas = el<HTMLCanvasElement>("shot-canvas");
+const shotTitle = el("shot-title");
+const shotMeta = el("shot-meta");
+const shotPathEl = el("shot-path");
 const ZOOM_LEVELS = [0, 1, 2, 4, 8, 12, 16];
 let shotImg: HTMLImageElement | null = null;
 let currentShotPath = "";
@@ -221,37 +261,34 @@ let shotDrag: { x: number; y: number; px: number; py: number } | null = null;
 function drawShot(): void {
   const ctx = shotCanvas.getContext("2d");
   if (!ctx || !shotImg) return;
-  const rect = shotCanvas.getBoundingClientRect();
-  shotCanvas.width = Math.max(1, Math.round(rect.width));
-  shotCanvas.height = Math.max(1, Math.round(rect.height));
+  const r = shotCanvas.getBoundingClientRect();
+  shotCanvas.width = Math.max(1, Math.round(r.width));
+  shotCanvas.height = Math.max(1, Math.round(r.height));
   ctx.fillStyle = "#000";
   ctx.fillRect(0, 0, shotCanvas.width, shotCanvas.height);
-
   const z = ZOOM_LEVELS[zoomIdx];
   ctx.imageSmoothingEnabled = !exactMode && z < 2;
   if (z === 0) {
-    const scale = Math.min(shotCanvas.width / shotImg.width, shotCanvas.height / shotImg.height);
-    const dw = shotImg.width * scale;
-    const dh = shotImg.height * scale;
+    const s = Math.min(shotCanvas.width / shotImg.width, shotCanvas.height / shotImg.height);
+    const dw = shotImg.width * s;
+    const dh = shotImg.height * s;
     ctx.drawImage(shotImg, (shotCanvas.width - dw) / 2, (shotCanvas.height - dh) / 2, dw, dh);
-    zLabel.textContent = "Fit";
+    el("z-label").textContent = "Fit";
   } else {
     const dw = shotImg.width * z;
     const dh = shotImg.height * z;
-    const dx = shotCanvas.width / 2 - dw / 2 + panX;
-    const dy = shotCanvas.height / 2 - dh / 2 + panY;
-    ctx.drawImage(shotImg, dx, dy, dw, dh);
-    zLabel.textContent = `${z * 100}%${exactMode || z >= 2 ? " · Exact" : ""}`;
+    ctx.drawImage(shotImg, shotCanvas.width / 2 - dw / 2 + panX, shotCanvas.height / 2 - dh / 2 + panY, dw, dh);
+    el("z-label").textContent = `${z * 100}%${exactMode || z >= 2 ? " · Exact" : ""}`;
   }
 }
 
-zOut.onclick = () => { zoomIdx = Math.max(0, zoomIdx - 1); drawShot(); };
-zIn.onclick = () => { zoomIdx = Math.min(ZOOM_LEVELS.length - 1, zoomIdx + 1); drawShot(); };
-zFit.onclick = () => { zoomIdx = 0; panX = 0; panY = 0; drawShot(); };
-z100.onclick = () => { zoomIdx = 1; panX = 0; panY = 0; drawShot(); };
-zMode.onclick = () => {
+el("z-out").onclick = () => { zoomIdx = Math.max(0, zoomIdx - 1); drawShot(); };
+el("z-in").onclick = () => { zoomIdx = Math.min(ZOOM_LEVELS.length - 1, zoomIdx + 1); drawShot(); };
+el("z-fit").onclick = () => { zoomIdx = 0; panX = 0; panY = 0; drawShot(); };
+el("z-100").onclick = () => { zoomIdx = 1; panX = 0; panY = 0; drawShot(); };
+el("z-mode").onclick = () => {
   exactMode = !exactMode;
-  zMode.textContent = exactMode ? "Exact" : "Sharp";
+  el("z-mode").textContent = exactMode ? "Exact" : "Sharp";
   drawShot();
 };
 shotCanvas.addEventListener("wheel", (e) => {
@@ -260,8 +297,7 @@ shotCanvas.addEventListener("wheel", (e) => {
   drawShot();
 });
 shotCanvas.addEventListener("mousedown", (e) => {
-  if (ZOOM_LEVELS[zoomIdx] === 0) return;
-  shotDrag = { x: e.clientX, y: e.clientY, px: panX, py: panY };
+  if (ZOOM_LEVELS[zoomIdx] !== 0) shotDrag = { x: e.clientX, y: e.clientY, px: panX, py: panY };
 });
 shotCanvas.addEventListener("mousemove", (e) => {
   if (!shotDrag) return;
@@ -271,40 +307,181 @@ shotCanvas.addEventListener("mousemove", (e) => {
 });
 window.addEventListener("mouseup", () => { shotDrag = null; });
 
-shotBack.onclick = () => {
+function showShotViewer(path: string, w: number, h: number, size: number, dataUrl: string, title: string): void {
+  currentShotPath = path;
+  zoomIdx = 0;
+  panX = 0;
+  panY = 0;
+  shotTitle.textContent = title;
+  shotMeta.textContent = `${w}×${h} · ${(size / 1024).toFixed(0)} KB · Lossless PNG`;
+  shotPathEl.textContent = path;
+  shotImg = new Image();
+  shotImg.onload = () => {
+    document.body.classList.add("viewer-mode");
+    void invoke("set_window_mode", { mode: "viewer" }).then(() => setTimeout(drawShot, 50));
+  };
+  shotImg.src = dataUrl;
+}
+
+el("shot-back").onclick = () => {
   document.body.classList.remove("viewer-mode");
   void invoke("set_window_mode", { mode: "main" });
 };
-shotCopyBtn.onclick = async () => {
+el("shot-copy").onclick = async () => {
   if (!currentShotPath) return;
   const ok = await invoke<boolean>("copy_screenshot", { path: currentShotPath });
   shotTitle.textContent = ok ? "Copied to clipboard" : "Copy failed";
 };
-shotOpenBtn.onclick = () => { if (currentShotPath) void invoke("open_file", { path: currentShotPath }); };
-shotFolderBtn.onclick = () => void invoke("open_folder");
-shot4xBtn.onclick = async () => {
+el("shot-open").onclick = () => { if (currentShotPath) void invoke("open_file", { path: currentShotPath }); };
+el("shot-folder").onclick = () => void invoke("open_folder");
+el("shot-4x").onclick = async () => {
   if (!currentShotPath) return;
-  shot4xBtn.disabled = true;
+  const b = el<HTMLButtonElement>("shot-4x");
+  b.disabled = true;
   try {
     const out = await invoke<string>("render_4x", { path: currentShotPath });
     shotTitle.textContent = `Saved 4x render: ${out.split("\\").pop()}`;
-  } catch (error) {
-    shotTitle.textContent = `Render 4x error: ${error}`;
+  } catch (e) {
+    shotTitle.textContent = `Render 4x error: ${e}`;
   }
-  shot4xBtn.disabled = false;
+  b.disabled = false;
 };
 
-// ---------------- Recording Controls ----------------
-startBtn.onclick = async () => {
-  startBtn.disabled = true;
+btnShot.onclick = async () => {
+  btnShot.disabled = true;
   try {
+    const reg = state.source === "region" ? state.region : null;
+    const [path, w, h, size, copied, dataUrl] = await invoke<[string, number, number, number, boolean, string]>(
+      "take_screenshot",
+      { target: selDisplay.value || "monitor:0", region: reg },
+    );
+    showShotViewer(path, w, h, size, dataUrl, copied ? "Screenshot captured & copied" : "Screenshot captured");
+  } catch (e) {
+    statusEl.textContent = `Screenshot error: ${e}`;
+  }
+  btnShot.disabled = false;
+};
+
+btnShots.onclick = async () => {
+  try {
+    const files = await invoke<[string, string, number][]>("list_files", { kind: "shots" });
+    if (!files.length) {
+      statusEl.textContent = "No screenshots found in Videos\\Recordings yet.";
+      return;
+    }
+    const [path, name] = files[0];
+    const [w, h, size, dataUrl] = await invoke<[number, number, number, string]>("load_screenshot", { path });
+    showShotViewer(path, w, h, size, dataUrl, `Latest screenshot: ${name}`);
+  } catch (e) {
+    statusEl.textContent = `Screenshots error: ${e}`;
+  }
+};
+
+// ---------------- Export (Trim / Compress / YouTube) ----------------
+let expKind: "trim" | "compress" | "youtube" = "trim";
+let expSelectedPath = "";
+
+async function openExport(kind: "trim" | "compress" | "youtube"): Promise<void> {
+  expKind = kind;
+  expSelectedPath = "";
+  el("exp-title").textContent = kind === "trim"
+    ? "Trim video"
+    : kind === "compress"
+      ? `Compress video (${state.compress})`
+      : `YouTube copy (${state.yt === "2160" ? "4K" : "1440p"})`;
+  el("trim-fields").style.display = kind === "trim" ? "flex" : "none";
+  el("exp-note").textContent = "";
+  const listEl = el("exp-list");
+  listEl.innerHTML = "";
+  try {
+    const files = await invoke<[string, string, number][]>("list_files", { kind: "videos" });
+    for (const [p, name, size] of files) {
+      const div = document.createElement("div");
+      div.className = "file-item";
+      div.innerHTML = `<span>${name}</span><span>${(size / 1_048_576).toFixed(1)} MB</span>`;
+      div.onclick = () => {
+        listEl.querySelectorAll(".file-item").forEach((x) => x.classList.remove("sel"));
+        div.classList.add("sel");
+        expSelectedPath = p;
+      };
+      listEl.appendChild(div);
+    }
+    if (!files.length) listEl.innerHTML = '<div class="file-item">No recordings found.</div>';
+  } catch (e) {
+    el("exp-note").textContent = `Error: ${e}`;
+  }
+  document.body.classList.add("export-mode");
+}
+
+el("exp-back").onclick = () => document.body.classList.remove("export-mode");
+el("exp-run").onclick = async () => {
+  if (!expSelectedPath) {
+    el("exp-note").textContent = "Please click a video file first.";
+    return;
+  }
+  const runBtn = el<HTMLButtonElement>("exp-run");
+  runBtn.disabled = true;
+  el("exp-note").textContent = "Processing with FFmpeg… please wait.";
+  try {
+    let out = "";
+    if (expKind === "trim") {
+      const s = Number(el<HTMLInputElement>("trim-start").value);
+      const e = Number(el<HTMLInputElement>("trim-end").value);
+      out = await invoke<string>("run_trim", { path: expSelectedPath, startSec: s, endSec: e });
+    } else if (expKind === "compress") {
+      out = await invoke<string>("run_compress", { path: expSelectedPath, level: state.compress });
+    } else {
+      out = await invoke<string>("run_youtube", { path: expSelectedPath, height: Number(state.yt) });
+    }
+    el("exp-note").textContent = `Done! Saved: ${out}`;
+  } catch (e) {
+    el("exp-note").textContent = `Export failed: ${e}`;
+  }
+  runBtn.disabled = false;
+};
+
+btnTrim.onclick = () => void openExport("trim");
+btnCompress.onclick = () => void openExport("compress");
+btnYoutube.onclick = () => void openExport("youtube");
+
+// ---------------- Recording Controls ----------------
+function formatTime(ms: number): string {
+  const s = Math.floor(ms / 1000);
+  return [Math.floor(s / 60), s % 60].map((n) => String(n).padStart(2, "0")).join(":");
+}
+
+async function tick(): Promise<void> {
+  const now = Date.now();
+  if (!paused) activeMs += now - lastTick;
+  lastTick = now;
+  clockEl.textContent = formatTime(activeMs);
+  try {
+    const bytes = await invoke<number>("recording_stats");
+    mbEl.textContent = `${(bytes / 1_048_576).toFixed(1)} MB`;
+  } catch {
+    // ignore
+  }
+}
+
+btnRecord.onclick = async () => {
+  btnRecord.disabled = true;
+  try {
+    const target = state.source === "window"
+      ? (selWindow.value || "monitor:0")
+      : (selDisplay.value || "monitor:0");
+    const region = state.source === "region" ? state.region : null;
+    const fpsNum = state.fps === "auto" ? 30 : Number(state.fps);
+    const mic = state.micAudio ? (selMic.value || null) : null;
+
     const [path, canPause] = await invoke<[string, boolean]>("start", {
-      fps: Number(fpsEl.value),
-      quality: qualityEl.value,
-      target: targetEl.value || "monitor:0",
-      showCursor: cursorEl.checked,
-      region: selectedRegion,
-      micDevice: micEl.value || null,
+      fps: fpsNum,
+      preset: state.preset,
+      colorMode: state.color,
+      target,
+      brightness: state.brightness,
+      contrast: state.contrast,
+      region,
+      micDevice: mic,
     });
     activeMs = 0;
     lastTick = Date.now();
@@ -317,10 +494,10 @@ startBtn.onclick = async () => {
     timer = window.setInterval(() => void tick(), 500);
     document.body.classList.add("recording");
     statusEl.textContent = `Recording to ${path}`;
-  } catch (error) {
-    statusEl.textContent = `Error: ${error}`;
+  } catch (e) {
+    statusEl.textContent = `Error: ${e}`;
   }
-  startBtn.disabled = false;
+  btnRecord.disabled = false;
 };
 
 pauseBtn.onclick = async () => {
@@ -329,8 +506,8 @@ pauseBtn.onclick = async () => {
     paused = await invoke<boolean>("set_paused", { paused: !paused });
     pauseBtn.textContent = paused ? "Resume" : "Pause";
     dotEl.classList.toggle("paused", paused);
-  } catch (error) {
-    statusEl.textContent = `Pause error: ${error}`;
+  } catch (e) {
+    statusEl.textContent = `Pause error: ${e}`;
   }
   pauseBtn.disabled = false;
 };
@@ -347,43 +524,13 @@ stopBtn.onclick = async () => {
     const secs = Math.max(activeMs / 1000, 0.1);
     statusEl.textContent = frames > 0
       ? `Saved ${path} | ${frames} frames (${(frames / secs).toFixed(1)} fps avg)`
-      : `Saved ${path} (Sharp 4:4:4 BT.709)`;
-  } catch (error) {
+      : `Saved ${path} (${state.preset}, ${state.color})`;
+  } catch (e) {
     document.body.classList.remove("recording");
-    statusEl.textContent = `Error: ${error}`;
+    statusEl.textContent = `Error: ${e}`;
   }
   stopBtn.disabled = false;
 };
 
-shotBtn.onclick = async () => {
-  shotBtn.disabled = true;
-  try {
-    const [path, w, h, size, copied, dataUrl] = await invoke<[string, number, number, number, boolean, string]>(
-      "take_screenshot",
-      { target: targetEl.value || "monitor:0", region: selectedRegion },
-    );
-    currentShotPath = path;
-    zoomIdx = 0;
-    panX = 0;
-    panY = 0;
-    shotTitle.textContent = copied ? "Screenshot captured & copied" : "Screenshot captured";
-    shotMeta.textContent = `${w}×${h} · ${(size / 1024).toFixed(0)} KB · Lossless PNG`;
-    shotPathEl.textContent = path;
-    shotImg = new Image();
-    shotImg.onload = () => {
-      document.body.classList.add("viewer-mode");
-      void invoke("set_window_mode", { mode: "viewer" }).then(() => {
-        setTimeout(drawShot, 50);
-      });
-    };
-    shotImg.src = dataUrl;
-  } catch (error) {
-    statusEl.textContent = `Screenshot error: ${error}`;
-  }
-  shotBtn.disabled = false;
-};
-
-refreshBtn.onclick = () => void loadDevices();
-folderBtn.onclick = () => void invoke("open_folder");
-
-void loadDevices();
+updateSummary();
+void refreshEnv();

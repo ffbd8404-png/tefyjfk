@@ -1,6 +1,7 @@
-//! Screen capture backend:
-//! - `sharp444` (monitors, when `ffmpeg` is in PATH): `ddagrab` -> `hwdownload,format=bgra,format=yuv444p` + `BT.709`.
-//! - `standard` / `high` / `ultra` (or windows / no FFmpeg): `windows-capture` GPU hardware encoder.
+//! Screen capture & export backend:
+//! - Monitors (`ddagrab` via `ffmpeg` when available for Sharp 4:4:4 / Lossless / Brightness-Contrast / Region / Mic).
+//! - Windows & GPU fallback (`windows-capture` hardware encoder).
+//! - Screenshots (lossless PNG + clipboard + 4x render) and Exports (Trim, Compress, YouTube copy).
 
 use std::io::Write;
 use std::os::windows::process::CommandExt;
@@ -90,25 +91,27 @@ pub fn to_base64(bytes: &[u8]) -> String {
     out
 }
 
-/// Lists available monitors and visible application windows as `(id, label)`.
-pub fn list_targets() -> Vec<(String, String)> {
-    let mut targets = Vec::new();
+/// Lists displays `(id, label)` and windows `(id, label)`.
+pub fn list_displays_and_windows() -> (Vec<(String, String)>, Vec<(String, String)>) {
+    let mut displays = Vec::new();
     if let Ok(monitors) = Monitor::enumerate() {
         for (idx, m) in monitors.iter().enumerate() {
             let w = m.width().unwrap_or(0);
             let h = m.height().unwrap_or(0);
-            let tag = if idx == 0 { "Primary Display" } else { "Display" };
-            targets.push((format!("monitor:{idx}"), format!("{tag} {} ({w}x{h})", idx + 1)));
+            let tag = if idx == 0 { "Primary" } else { "Display" };
+            displays.push((format!("monitor:{idx}"), format!("{tag} — {w}×{h} ({idx})")));
         }
     }
-    if targets.is_empty() {
-        targets.push(("monitor:0".into(), "Primary Display".into()));
+    if displays.is_empty() {
+        displays.push(("monitor:0".into(), "Primary Display".into()));
     }
-    if let Ok(windows) = Window::enumerate() {
-        for w in windows {
+
+    let mut windows = Vec::new();
+    if let Ok(wins) = Window::enumerate() {
+        for w in wins {
             let title = w.title().unwrap_or_default();
             let trimmed = title.trim();
-            if trimmed.is_empty() || trimmed == "Pro Recorder" {
+            if trimmed.is_empty() || trimmed == "Pro Screen Recorder" {
                 continue;
             }
             let width = w.width().unwrap_or(0);
@@ -116,14 +119,13 @@ pub fn list_targets() -> Vec<(String, String)> {
             if width < 64 || height < 64 {
                 continue;
             }
-            targets.push((format!("window:{trimmed}"), format!("Window: {trimmed} ({width}x{height})")));
+            windows.push((format!("window:{trimmed}"), format!("{trimmed} ({width}×{height})")));
         }
     }
-    targets
+    (displays, windows)
 }
 
-/// Lists DirectShow audio input devices (microphones) detected by FFmpeg.
-pub fn list_mics() -> Vec<String> {
+pub fn list_audio_inputs() -> Vec<String> {
     let out = Command::new("ffmpeg")
         .args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
         .creation_flags(CREATE_NO_WINDOW)
@@ -132,21 +134,21 @@ pub fn list_mics() -> Vec<String> {
         return Vec::new();
     };
     let text = String::from_utf8_lossy(&output.stderr);
-    let mut mics = Vec::new();
+    let mut devices = Vec::new();
     for line in text.lines() {
         if !line.contains("(audio)") {
             continue;
         }
         if let Some(start) = line.find('"') {
             if let Some(end) = line[start + 1..].find('"') {
-                mics.push(line[start + 1..start + 1 + end].to_string());
+                devices.push(line[start + 1..start + 1 + end].to_string());
             }
         }
     }
-    mics
+    devices
 }
 
-fn ffmpeg_available() -> bool {
+pub fn ffmpeg_available() -> bool {
     Command::new("ffmpeg")
         .arg("-version")
         .creation_flags(CREATE_NO_WINDOW)
@@ -155,6 +157,27 @@ fn ffmpeg_available() -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+pub fn list_media_files(folder: &Path, exts: &[&str]) -> Vec<(String, String, u64)> {
+    let mut items = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            if exts.iter().any(|&e| e == ext) {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let modified = entry.metadata().and_then(|m| m.modified()).ok();
+                items.push((modified, p.display().to_string(), name, size));
+            }
+        }
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.into_iter().take(20).map(|(_, p, n, s)| (p, n, s)).collect()
 }
 
 pub fn copy_image_to_clipboard(path: &Path) -> bool {
@@ -172,6 +195,14 @@ pub fn copy_image_to_clipboard(path: &Path) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+pub fn load_png_info(path: &Path) -> Result<(u32, u32, u64, String), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let size = bytes.len() as u64;
+    let (w, h) = png_dimensions(&bytes).unwrap_or((0, 0));
+    let data_url = format!("data:image/png;base64,{}", to_base64(&bytes));
+    Ok((w, h, size, data_url))
 }
 
 pub fn take_screenshot(
@@ -200,14 +231,12 @@ pub fn take_screenshot(
         .arg(path)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("FFmpeg not available for screenshot: {e}"))?;
+        .map_err(|e| format!("FFmpeg not available: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     let copied = copy_image_to_clipboard(path);
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let (w, h) = png_dimensions(&bytes).unwrap_or((0, 0));
-    let data_url = format!("data:image/png;base64,{}", to_base64(&bytes));
+    let (w, h, _, data_url) = load_png_info(path)?;
     Ok((w, h, copied, data_url))
 }
 
@@ -253,6 +282,88 @@ pub fn render_4x_png(source: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+pub fn trim_video(source: &Path, start_sec: f64, end_sec: f64) -> Result<PathBuf, String> {
+    if end_sec <= start_sec {
+        return Err("End time must be greater than start time.".into());
+    }
+    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let target = source.with_file_name(format!("{stem}_trim.mp4"));
+    let dur = format!("{:.3}", end_sec - start_sec);
+    let st = format!("{start_sec:.3}");
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-ss", &st, "-i"])
+        .arg(source)
+        .args([
+            "-t", &dur, "-c:v", "libx264", "-preset", "medium", "-crf", "16",
+            "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709",
+            "-color_trc", "bt709", "-color_range", "tv",
+            "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-movflags", "+faststart", "-y",
+        ])
+        .arg(&target)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("FFmpeg error: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(target)
+}
+
+pub fn compress_video(source: &Path, level: &str) -> Result<PathBuf, String> {
+    let (crf, fps_cap, audio_rate) = match level {
+        "tiny" => ("34", Some("24"), "96k"),
+        "small" => ("28", None, "128k"),
+        _ => ("23", None, "160k"),
+    };
+    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let target = source.with_file_name(format!("{stem}_{level}.mp4"));
+    let vf = match fps_cap {
+        Some(f) => format!("fps={f},format=yuv420p"),
+        None => "format=yuv420p".to_string(),
+    };
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(source)
+        .args([
+            "-vf", &vf, "-c:v", "libx264", "-preset", "slow", "-crf", crf,
+            "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709",
+            "-color_trc", "bt709", "-color_range", "tv",
+            "-c:a", "aac", "-b:a", audio_rate, "-ar", "48000", "-movflags", "+faststart", "-y",
+        ])
+        .arg(&target)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("FFmpeg error: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(target)
+}
+
+pub fn youtube_copy(source: &Path, target_height: u32) -> Result<PathBuf, String> {
+    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let target = source.with_file_name(format!("{stem}_youtube_{target_height}p.mp4"));
+    let vf = format!("scale=-2:{target_height}:flags=lanczos,format=yuv420p");
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(source)
+        .args([
+            "-vf", &vf, "-c:v", "libx264", "-preset", "medium", "-crf", "14",
+            "-profile:v", "high", "-bf", "2", "-pix_fmt", "yuv420p",
+            "-colorspace", "bt709", "-color_primaries", "bt709",
+            "-color_trc", "bt709", "-color_range", "tv",
+            "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-movflags", "+faststart", "-y",
+        ])
+        .arg(&target)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("FFmpeg error: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(target)
+}
+
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
@@ -262,11 +373,15 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_ffmpeg_ddagrab(
     path: &PathBuf,
     output_idx: usize,
     fps: u32,
-    show_cursor: bool,
+    preset_kind: &str,
+    color_mode: &str,
+    brightness: i32,
+    contrast: i32,
     region: Option<(u32, u32, u32, u32)>,
     mic_device: Option<&str>,
 ) -> Result<Child, String> {
@@ -274,17 +389,20 @@ fn start_ffmpeg_ddagrab(
         let ew = (w & !1).max(2);
         let eh = (h & !1).max(2);
         format!(
-            "ddagrab=output_idx={output_idx}:framerate={fps}:video_size={ew}x{eh}:offset_x={x}:offset_y={y}:draw_mouse={}:output_fmt=bgra:allow_fallback=0",
-            u8::from(show_cursor)
+            "ddagrab=output_idx={output_idx}:framerate={fps}:video_size={ew}x{eh}:offset_x={x}:offset_y={y}:draw_mouse=1:output_fmt=bgra:allow_fallback=0"
         )
     } else {
         format!(
-            "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse={}:output_fmt=bgra:allow_fallback=0",
-            u8::from(show_cursor)
+            "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1:output_fmt=bgra:allow_fallback=0"
         )
     };
-    let vf = "hwdownload,format=bgra,format=yuv444p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
-    let preset = if fps <= 30 { "fast" } else { "veryfast" };
+
+    let mut filters = vec!["hwdownload".to_string(), "format=bgra".to_string()];
+    if brightness != 0 || contrast != 0 {
+        let b = (brightness as f64 / 100.0).clamp(-0.5, 0.5);
+        let c = (1.0 + contrast as f64 / 100.0).clamp(0.5, 1.5);
+        filters.push(format!("eq=brightness={b:.2}:contrast={c:.2}"));
+    }
 
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &graph]);
@@ -292,14 +410,25 @@ fn start_ffmpeg_ddagrab(
         let input = format!("audio={mic}");
         cmd.args(["-f", "dshow", "-i", &input]);
     }
-    cmd.args([
-        "-vf", vf,
-        "-c:v", "libx264", "-preset", preset, "-crf", "10",
-        "-x264-params", "no-deblock=1:aq-mode=2:colorprim=bt709:transfer=bt709:colormatrix=bt709",
-        "-colorspace", "bt709", "-color_primaries", "bt709",
-        "-color_trc", "bt709", "-color_range", "tv",
-        "-pix_fmt", "yuv444p",
-    ]);
+
+    if preset_kind == "lossless" {
+        filters.push("format=rgb24".to_string());
+        cmd.args(["-vf", &filters.join(","), "-c:v", "libx264rgb", "-preset", "veryfast", "-crf", "0", "-pix_fmt", "rgb24"]);
+    } else {
+        let pix = if color_mode == "444" { "yuv444p" } else { "yuv420p" };
+        filters.push(format!("format={pix}"));
+        filters.push("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv".to_string());
+        let speed = if fps <= 30 { "fast" } else { "veryfast" };
+        cmd.args([
+            "-vf", &filters.join(","),
+            "-c:v", "libx264", "-preset", speed, "-crf", "10",
+            "-x264-params", "no-deblock=1:aq-mode=2:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+            "-colorspace", "bt709", "-color_primaries", "bt709",
+            "-color_trc", "bt709", "-color_range", "tv",
+            "-pix_fmt", pix,
+        ]);
+    }
+
     if mic_device.is_some() {
         cmd.args(["-c:a", "aac", "-b:a", "192k", "-ar", "48000"]);
     }
@@ -313,14 +442,9 @@ fn start_ffmpeg_ddagrab(
     cmd.spawn().map_err(|e| format!("Failed to start ffmpeg: {e}"))
 }
 
-fn compute_bitrate(width: u32, height: u32, fps: u32, quality: &str) -> u32 {
+fn compute_bitrate(width: u32, height: u32, fps: u32) -> u32 {
     let pixels_per_sec = u64::from(width) * u64::from(height) * u64::from(fps);
-    let (divisor, min_bps, max_bps) = match quality {
-        "ultra" => (2, 25_000_000_u64, 80_000_000_u64),
-        "high" | "sharp444" => (3, 15_000_000_u64, 65_000_000_u64),
-        _ => (8, 6_000_000_u64, 40_000_000_u64),
-    };
-    (pixels_per_sec / divisor).clamp(min_bps, max_bps) as u32
+    (pixels_per_sec / 3).clamp(15_000_000, 65_000_000) as u32
 }
 
 enum Backend {
@@ -341,31 +465,31 @@ pub struct Recording {
 }
 
 impl Recording {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         path: PathBuf,
         fps: u32,
-        quality: &str,
+        preset: &str,
+        color_mode: &str,
         target: &str,
-        show_cursor: bool,
+        brightness: i32,
+        contrast: i32,
         region: Option<(u32, u32, u32, u32)>,
         mic_device: Option<&str>,
     ) -> Result<Self, String> {
         let fps = fps.clamp(24, 360);
+        let needs_ffmpeg = preset != "gpu" || color_mode == "444" || region.is_some()
+            || mic_device.is_some() || brightness != 0 || contrast != 0;
 
-        if (quality == "sharp444" || region.is_some() || mic_device.is_some())
-            && !target.starts_with("window:")
-            && ffmpeg_available()
-        {
+        if needs_ffmpeg && !target.starts_with("window:") && ffmpeg_available() {
             let idx: usize = target.strip_prefix("monitor:").and_then(|s| s.parse().ok()).unwrap_or(0);
-            let child = start_ffmpeg_ddagrab(&path, idx, fps, show_cursor, region, mic_device)?;
+            let child = start_ffmpeg_ddagrab(
+                &path, idx, fps, preset, color_mode, brightness, contrast, region, mic_device,
+            )?;
             return Ok(Self { backend: Backend::Ffmpeg { child }, path });
         }
 
-        let cursor = if show_cursor {
-            CursorCaptureSettings::WithCursor
-        } else {
-            CursorCaptureSettings::WithoutCursor
-        };
+        let cursor = CursorCaptureSettings::WithCursor;
         let interval = MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(1.0 / f64::from(fps)));
         let frames = Arc::new(AtomicU64::new(0));
         let paused = Arc::new(AtomicBool::new(false));
@@ -378,7 +502,7 @@ impl Recording {
                 .ok_or_else(|| format!("Window not found: {title}"))?;
             let width = (win.width().map_err(|e| e.to_string())?.max(2) as u32) & !1;
             let height = (win.height().map_err(|e| e.to_string())?.max(2) as u32) & !1;
-            let bitrate = compute_bitrate(width, height, fps, quality);
+            let bitrate = compute_bitrate(width, height, fps);
             let options = Options {
                 width, height, fps, bitrate, path: path.clone(),
                 frames: frames.clone(), paused: paused.clone(),
@@ -398,7 +522,7 @@ impl Recording {
             .ok_or_else(|| "No monitor found.".to_string())?;
         let width = (monitor.width().map_err(|e| e.to_string())? & !1).max(2);
         let height = (monitor.height().map_err(|e| e.to_string())? & !1).max(2);
-        let bitrate = compute_bitrate(width, height, fps, quality);
+        let bitrate = compute_bitrate(width, height, fps);
         let options = Options {
             width, height, fps, bitrate, path: path.clone(),
             frames: frames.clone(), paused: paused.clone(),
@@ -425,7 +549,6 @@ impl Recording {
         std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
     }
 
-    /// Stops capture, finishes the MP4 and returns the number of frames written.
     pub fn stop(self) -> Result<u64, String> {
         match self.backend {
             Backend::Wgc { control, frames, .. } => {

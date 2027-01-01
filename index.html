@@ -1,111 +1,207 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Pro Recorder</title>
+<html lang="en"><head><meta charset="utf-8"><title>Pro Screen Recorder</title>
 <style>
   *{box-sizing:border-box}
-  body{margin:0;padding:18px;background:#101218;color:#f5f5f7;font:13.5px "Segoe UI",sans-serif}
-  h2{margin:0 0 12px;font-size:17px;font-weight:600;display:flex;align-items:center;justify-content:space-between}
-  .card{background:#1b1e27;border:1px solid #2c313f;border-radius:14px;padding:14px;margin-bottom:12px}
+  body{margin:0;padding:18px 20px;background:#101218;color:#f5f5f7;font:13px "Segoe UI",sans-serif}
+  .top-head{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:14px}
+  .title{font-size:20px;font-weight:600;margin:0}
+  .summary{text-align:right;color:#98a0b3;font-size:11.5px;line-height:1.4}
+  .pill-bar{display:flex;gap:10px;justify-content:center;margin-bottom:16px;flex-wrap:wrap}
+  .pill{border:0;border-radius:999px;padding:9px 18px;font:600 13px "Segoe UI",sans-serif;color:#f5f5f7;background:#2c313f;cursor:pointer}
+  .pill:disabled{opacity:.5;cursor:not-allowed}
+  .pill-red{background:#ff453a}.pill-blue{background:#0a84ff}.pill-amber{background:#ffc14d;color:#101218}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px}
+  .card{background:#1b1e27;border:1px solid #2c313f;border-radius:12px;padding:14px 16px}
+  .card h3{margin:0 0 12px;font-size:14px;font-weight:600}
   .row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
   .row:last-child{margin-bottom:0}
-  label{color:#98a0b3;font-size:12.5px;min-width:74px}
-  select,button{font:inherit;border:0;border-radius:10px;padding:8px 12px;background:#2c313f;color:#f5f5f7;cursor:pointer}
-  select{flex:1;min-width:0}
-  button{border-radius:999px;padding:9px 16px;font-weight:600}
-  button:disabled{opacity:.5;cursor:not-allowed}
-  .btn-rec{background:#ff453a;flex:1}
-  .btn-shot{background:#0a84ff}
-  .btn-sec{background:#2c313f}
-  .btn-pause{background:#ffc14d;color:#101218}
-  .btn-green{background:#30d158;color:#101218}
-  .actions{display:flex;gap:8px;align-items:center}
-  #status{color:#98a0b3;font-size:12px;line-height:1.45;word-break:break-word;margin-top:10px}
-  .chk{display:flex;align-items:center;gap:8px;color:#f5f5f7;font-size:13px;cursor:pointer}
-  .bar,.viewer,.picker{display:none}
+  .lbl{color:#98a0b3;font-size:12.5px;min-width:86px}
+  .seg{display:inline-flex;background:#101218;border:1px solid #2c313f;border-radius:8px;padding:2px;gap:2px;flex:1}
+  .seg button{flex:1;border:0;background:transparent;color:#98a0b3;padding:5px 8px;border-radius:6px;font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
+  .seg button.active{background:#343a4a;color:#f5f5f7;font-weight:600}
+  select{flex:1;min-width:0;background:#101218;color:#f5f5f7;border:1px solid #2c313f;border-radius:8px;padding:6px 10px;font:inherit;font-size:12.5px}
+  .toggle-wrap{display:flex;align-items:center;gap:10px;cursor:pointer}
+  .switch{width:42px;height:22px;border-radius:999px;background:#2c313f;position:relative;transition:.15s}
+  .switch::after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#fff;transition:.15s}
+  .switch.on{background:#30d158}.switch.on::after{left:22px}
+  .slider-wrap{display:flex;align-items:center;gap:10px;flex:1}
+  input[type=range]{flex:1;accent-color:#f5f5f7}
+  .footer{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:4px}
+  #status{color:#98a0b3;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .bar,.viewer,.picker,.export-dlg{display:none}
   body.recording{padding:10px 14px}
-  body.recording .setup{display:none}
+  body.recording .main-ui{display:none}
   body.recording .bar{display:flex;align-items:center;justify-content:space-between;gap:10px;height:100%}
-  body.viewer-mode .setup,body.picker-mode .setup{display:none}
-  body.viewer-mode .viewer{display:block}
-  body.picker-mode .picker{display:block}
+  body.viewer-mode .main-ui,body.picker-mode .main-ui,body.export-mode .main-ui{display:none}
+  body.viewer-mode .viewer,body.picker-mode .picker,body.export-mode .export-dlg{display:block}
   .dot{width:10px;height:10px;border-radius:50%;background:#ff453a;flex-shrink:0}
   .dot.paused{background:#ffc14d}
   #clock{font-size:17px;font-weight:700;font-variant-numeric:tabular-nums;min-width:52px}
   #mb{color:#98a0b3;font-size:12px;font-variant-numeric:tabular-nums;min-width:62px}
-  .canvas-box{background:#000;border:1px solid #2c313f;border-radius:10px;overflow:hidden;position:relative}
+  .canvas-box{background:#000;border:1px solid #2c313f;border-radius:10px;overflow:hidden}
   .zoom-bar{display:flex;align-items:center;gap:6px;margin:8px 0;flex-wrap:wrap}
   .zoom-bar button{padding:5px 11px;font-size:12px}
-  #shot-canvas{display:block;width:100%;height:350px;cursor:grab}
-  #shot-canvas:active{cursor:grabbing}
+  #shot-canvas{display:block;width:100%;height:360px;cursor:grab}
   #pick-canvas{display:block;width:100%;height:440px;cursor:crosshair}
+  .file-list{max-height:240px;overflow:auto;border:1px solid #2c313f;border-radius:10px;background:#101218;margin:10px 0}
+  .file-item{padding:8px 12px;border-bottom:1px solid #1b1e27;cursor:pointer;display:flex;justify-content:space-between;font-size:12.5px}
+  .file-item:hover,.file-item.sel{background:#2c313f}
+  input[type=number]{width:84px;background:#101218;color:#f5f5f7;border:1px solid #2c313f;border-radius:8px;padding:6px 8px;font:inherit}
 </style></head><body>
 
-<div class="setup">
-  <h2><span>Pro Recorder</span><button id="refresh" class="btn-sec" style="padding:5px 11px;font-size:12px">Refresh</button></h2>
-  <div class="card">
-    <div class="row"><label for="target">Capture</label><select id="target"></select></div>
-    <div class="row"><label>Region</label>
-      <div style="display:flex;gap:6px;flex:1;align-items:center">
-        <span id="region-label" style="flex:1;color:#f5f5f7;font-size:12.5px">Full screen</span>
-        <button id="pick-region" class="btn-sec" style="padding:6px 12px;font-size:12px">Select Area</button>
-        <button id="clear-region" class="btn-sec" style="padding:6px 10px;font-size:12px;display:none">Reset</button>
+<div class="main-ui">
+  <div class="top-head">
+    <h1 class="title">Pro Screen Recorder</h1>
+    <div id="summary" class="summary">Full screen, 60 fps, Sharp text<br>Select Region or Window anytime</div>
+  </div>
+
+  <div class="pill-bar">
+    <button id="btn-record" class="pill pill-red">● Start recording</button>
+    <button id="btn-shot" class="pill pill-blue">✂ Screenshot</button>
+    <button id="btn-trim" class="pill">Trim video</button>
+    <button id="btn-compress" class="pill">Compress video</button>
+    <button id="btn-youtube" class="pill">YouTube copy</button>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h3>Capture</h3>
+      <div class="row"><span class="lbl">Source</span>
+        <div class="seg" id="seg-source">
+          <button data-v="full" class="active">Full screen</button>
+          <button data-v="region">Region</button>
+          <button data-v="window">Window</button>
+        </div>
+      </div>
+      <div class="row"><span class="lbl">Display</span><select id="sel-display"></select></div>
+      <div class="row"><span class="lbl">Window</span><select id="sel-window"></select></div>
+      <div class="row"><span class="lbl">Frame rate</span>
+        <div class="seg" id="seg-fps">
+          <button data-v="auto">Auto</button>
+          <button data-v="30">30</button>
+          <button data-v="60" class="active">60</button>
+          <button data-v="120">120</button>
+          <button data-v="144">144</button>
+          <button data-v="240">240</button>
+        </div>
       </div>
     </div>
-    <div class="row"><label for="fps">FPS</label>
-      <select id="fps"><option>30</option><option selected>60</option><option>120</option><option>240</option></select>
+
+    <div class="card">
+      <h3>Quality</h3>
+      <div class="row"><span class="lbl">Preset</span>
+        <div class="seg" id="seg-preset">
+          <button data-v="gpu">GPU</button>
+          <button data-v="sharp" class="active">Sharp text</button>
+          <button data-v="lossless">Lossless</button>
+        </div>
+      </div>
+      <div class="row"><span class="lbl">Color</span>
+        <div class="seg" id="seg-color">
+          <button data-v="420">Standard 4:2:0</button>
+          <button data-v="444" class="active">Full 4:4:4</button>
+        </div>
+      </div>
+      <div class="row"><span class="lbl">Compress to</span>
+        <div class="seg" id="seg-compress">
+          <button data-v="balanced">Balanced</button>
+          <button data-v="small" class="active">Small</button>
+          <button data-v="tiny">Tiny</button>
+        </div>
+      </div>
+      <div class="row"><span class="lbl">YouTube</span>
+        <div class="seg" id="seg-yt">
+          <button data-v="1440">1440p</button>
+          <button data-v="2160" class="active">4K</button>
+        </div>
+      </div>
     </div>
-    <div class="row"><label for="quality">Quality</label>
-      <select id="quality">
-        <option value="sharp444" selected>Sharp 4:4:4 (Exact Color · BT.709)</option>
-        <option value="high">GPU High (Crisp · 25–65 Mbps)</option>
-        <option value="ultra">GPU Ultra (Max · up to 80 Mbps)</option>
-        <option value="standard">GPU Standard (Smaller file)</option>
-      </select>
+
+    <div class="card">
+      <h3>Audio</h3>
+      <div class="row"><span class="lbl">System sound</span>
+        <div class="toggle-wrap" id="tog-sys"><span id="sys-txt" style="color:#98a0b3">Off</span><div id="sw-sys" class="switch"></div></div>
+      </div>
+      <div class="row"><span class="lbl">Microphone</span>
+        <div class="toggle-wrap" id="tog-mic"><span id="mic-txt" style="color:#98a0b3">Off</span><div id="sw-mic" class="switch"></div></div>
+      </div>
+      <div class="row" id="mic-row" style="display:none"><span class="lbl">Mic device</span><select id="sel-mic"></select></div>
     </div>
-    <div class="row"><label for="mic">Mic Audio</label><select id="mic"><option value="">Off (No microphone)</option></select></div>
-    <div class="row"><label></label><label class="chk"><input type="checkbox" id="cursor" checked> Show mouse cursor</label></div>
+
+    <div class="card">
+      <h3>Picture</h3>
+      <div class="row"><span class="lbl">Brightness</span>
+        <div class="slider-wrap"><input id="rng-bright" type="range" min="-50" max="50" value="0"><span id="val-bright" style="min-width:26px;text-align:right">0</span></div>
+      </div>
+      <div class="row"><span class="lbl">Contrast</span>
+        <div class="slider-wrap"><input id="rng-contrast" type="range" min="-50" max="50" value="0"><span id="val-contrast" style="min-width:26px;text-align:right">0</span></div>
+      </div>
+    </div>
   </div>
-  <div class="actions">
-    <button id="start" class="btn-rec">Start recording</button>
-    <button id="shot" class="btn-shot">Screenshot</button>
-    <button id="folder" class="btn-sec">Folder</button>
+
+  <div class="footer">
+    <div id="status">Ready | Detecting hardware…</div>
+    <button id="btn-shots" class="pill" style="padding:7px 14px;font-size:12px">🖼 Screenshots</button>
   </div>
-  <div id="status">Ready. Sharp 4:4:4 uses exact BT.709 colour; floating bar hides during capture.</div>
 </div>
 
 <div class="bar">
   <span id="dot" class="dot"></span>
   <span id="clock">00:00</span>
   <span id="mb">0.0 MB</span>
-  <button id="pause" class="btn-pause">Pause</button>
-  <button id="stop" class="btn-rec" style="flex:0 0 auto">Stop</button>
+  <button id="pause" class="pill pill-amber" style="padding:7px 14px">Pause</button>
+  <button id="stop" class="pill pill-red" style="padding:7px 14px">Stop</button>
 </div>
 
 <div class="picker">
-  <h2><span>Drag on screen preview to select region</span><button id="pick-cancel" class="btn-sec" style="padding:5px 12px;font-size:12px">Cancel (Esc)</button></h2>
+  <div class="top-head">
+    <h2 style="margin:0;font-size:16px">Drag on screen preview to select region</h2>
+    <button id="pick-cancel" class="pill" style="padding:6px 14px;font-size:12px">Cancel (Esc)</button>
+  </div>
   <div class="canvas-box"><canvas id="pick-canvas"></canvas></div>
   <div id="pick-info" style="color:#98a0b3;font-size:12px;margin-top:8px">Drag a rectangle and release to apply.</div>
 </div>
 
 <div class="viewer">
-  <h2><span id="shot-title" style="color:#30d158">Screenshot captured</span><button id="shot-back" class="btn-sec" style="padding:5px 12px;font-size:12px">← Back to recorder</button></h2>
+  <div class="top-head">
+    <h2 id="shot-title" style="margin:0;font-size:16px;color:#30d158">Screenshot captured</h2>
+    <button id="shot-back" class="pill" style="padding:6px 14px;font-size:12px">← Back to recorder</button>
+  </div>
   <div class="canvas-box"><canvas id="shot-canvas"></canvas></div>
   <div class="zoom-bar">
-    <button id="z-out" class="btn-sec">−</button>
-    <button id="z-fit" class="btn-sec">Fit</button>
-    <button id="z-100" class="btn-sec">100%</button>
-    <button id="z-in" class="btn-sec">+</button>
-    <button id="z-mode" class="btn-sec">Sharp</button>
+    <button id="z-out" class="pill">−</button>
+    <button id="z-fit" class="pill">Fit</button>
+    <button id="z-100" class="pill">100%</button>
+    <button id="z-in" class="pill">+</button>
+    <button id="z-mode" class="pill">Sharp</button>
     <span id="z-label" style="color:#0a84ff;font-size:12px;font-weight:600;margin-left:4px">Fit</span>
     <span style="color:#98a0b3;font-size:11.5px;margin-left:auto">Scroll to zoom · Drag to pan</span>
   </div>
   <div id="shot-meta" style="font-size:12.5px;font-weight:600;margin-bottom:2px"></div>
   <div id="shot-path" style="color:#98a0b3;font-size:11.5px;margin-bottom:10px;word-break:break-all"></div>
-  <div class="actions">
-    <button id="shot-copy" class="btn-shot">Copy image</button>
-    <button id="shot-open" class="btn-sec">Open original</button>
-    <button id="shot-folder" class="btn-sec">Open folder</button>
-    <button id="shot-4x" class="btn-sec">Render 4x</button>
+  <div class="pill-bar" style="justify-content:flex-start;margin-bottom:0">
+    <button id="shot-copy" class="pill pill-blue">Copy image</button>
+    <button id="shot-open" class="pill">Open original</button>
+    <button id="shot-folder" class="pill">Open folder</button>
+    <button id="shot-4x" class="pill">Render 4x</button>
   </div>
+</div>
+
+<div class="export-dlg">
+  <div class="top-head">
+    <h2 id="exp-title" style="margin:0;font-size:16px">Export Video</h2>
+    <button id="exp-back" class="pill" style="padding:6px 14px;font-size:12px">← Back</button>
+  </div>
+  <div class="card">
+    <div style="color:#98a0b3;font-size:12px">Select a recording from Videos\Recordings:</div>
+    <div id="exp-list" class="file-list"></div>
+    <div id="trim-fields" class="row" style="display:none;justify-content:flex-start">
+      <span class="lbl">Start (s)</span><input id="trim-start" type="number" min="0" step="0.5" value="0">
+      <span class="lbl" style="min-width:54px;margin-left:12px">End (s)</span><input id="trim-end" type="number" min="0.5" step="0.5" value="10">
+    </div>
+    <div id="exp-note" style="color:#98a0b3;font-size:12px;margin-top:8px"></div>
+  </div>
+  <button id="exp-run" class="pill pill-blue">Run Export</button>
 </div>
 
 <script type="module" src="/src/main.ts"></script>
