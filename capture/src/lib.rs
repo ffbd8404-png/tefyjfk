@@ -3,6 +3,9 @@
 //! - Windows & GPU fallback (`windows-capture` hardware encoder).
 //! - Screenshots (lossless PNG + clipboard + 4x render) and Exports (Trim, Compress, YouTube copy).
 
+mod audio;
+
+use audio::AudioSession;
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -432,7 +435,6 @@ fn start_ffmpeg_ddagrab(
     brightness: i32,
     contrast: i32,
     region: Option<(u32, u32, u32, u32)>,
-    mic_device: Option<&str>,
 ) -> Result<Child, String> {
     let graph = if let Some((x, y, w, h)) = region {
         let ew = (w & !1).max(2);
@@ -455,10 +457,6 @@ fn start_ffmpeg_ddagrab(
 
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &graph]);
-    if let Some(mic) = mic_device {
-        let input = format!("audio={mic}");
-        cmd.args(["-f", "dshow", "-i", &input]);
-    }
 
     if preset_kind == "lossless" {
         filters.push("format=rgb24".to_string());
@@ -481,9 +479,6 @@ fn start_ffmpeg_ddagrab(
         ]);
     }
 
-    if mic_device.is_some() {
-        cmd.args(["-c:a", "aac", "-b:a", "192k", "-ar", "48000"]);
-    }
     if path.extension().and_then(|e| e.to_str()) == Some("mp4") {
         cmd.args(["-movflags", "+faststart"]);
     }
@@ -516,7 +511,9 @@ enum Backend {
 /// A running recording of a monitor or window.
 pub struct Recording {
     backend: Backend,
+    audio: Option<AudioSession>,
     pub path: PathBuf,
+    video_path: PathBuf,
 }
 
 impl Recording {
@@ -530,18 +527,32 @@ impl Recording {
         brightness: i32,
         contrast: i32,
         region: Option<(u32, u32, u32, u32)>,
-        mic_device: Option<&str>,
+        system_audio: bool,
+        mic_audio: bool,
     ) -> Result<Self, String> {
         let fps = fps.clamp(24, 360);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let folder = path.parent().unwrap_or_else(|| Path::new("."));
+        let audio = AudioSession::start(folder, stamp, system_audio, mic_audio);
+        let video_path = if audio.is_some() && ffmpeg_available() {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("mkv");
+            path.with_file_name(format!("tmp_vid_{stamp}.{ext}"))
+        } else {
+            path.clone()
+        };
+
         let needs_ffmpeg = preset != "gpu" || color_mode == "444" || region.is_some()
-            || mic_device.is_some() || brightness != 0 || contrast != 0;
+            || brightness != 0 || contrast != 0;
 
         if needs_ffmpeg && !target.starts_with("window:") && ffmpeg_available() {
             let idx: usize = target.strip_prefix("monitor:").and_then(|s| s.parse().ok()).unwrap_or(0);
             let child = start_ffmpeg_ddagrab(
-                &path, idx, fps, preset, color_mode, brightness, contrast, region, mic_device,
+                &video_path, idx, fps, preset, color_mode, brightness, contrast, region,
             )?;
-            return Ok(Self { backend: Backend::Ffmpeg { child }, path });
+            return Ok(Self { backend: Backend::Ffmpeg { child }, audio, path, video_path });
         }
 
         let cursor = CursorCaptureSettings::WithCursor;
@@ -559,7 +570,7 @@ impl Recording {
             let height = (win.height().map_err(|e| e.to_string())?.max(2) as u32) & !1;
             let bitrate = compute_bitrate(width, height, fps);
             let options = Options {
-                width, height, fps, bitrate, path: path.clone(),
+                width, height, fps, bitrate, path: video_path.clone(),
                 frames: frames.clone(), paused: paused.clone(),
             };
             let settings = Settings::new(
@@ -567,7 +578,7 @@ impl Recording {
                 interval, DirtyRegionSettings::Default, ColorFormat::Bgra8, options,
             );
             let control = Handler::start_free_threaded(settings).map_err(|e| e.to_string())?;
-            return Ok(Self { backend: Backend::Wgc { control, frames, paused }, path });
+            return Ok(Self { backend: Backend::Wgc { control, frames, paused }, audio, path, video_path });
         }
 
         let idx: usize = target.strip_prefix("monitor:").and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -579,7 +590,7 @@ impl Recording {
         let height = (monitor.height().map_err(|e| e.to_string())? & !1).max(2);
         let bitrate = compute_bitrate(width, height, fps);
         let options = Options {
-            width, height, fps, bitrate, path: path.clone(),
+            width, height, fps, bitrate, path: video_path.clone(),
             frames: frames.clone(), paused: paused.clone(),
         };
         let settings = Settings::new(
@@ -587,7 +598,7 @@ impl Recording {
             interval, DirtyRegionSettings::Default, ColorFormat::Bgra8, options,
         );
         let control = Handler::start_free_threaded(settings).map_err(|e| e.to_string())?;
-        Ok(Self { backend: Backend::Wgc { control, frames, paused }, path })
+        Ok(Self { backend: Backend::Wgc { control, frames, paused }, audio, path, video_path })
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -601,7 +612,7 @@ impl Recording {
     }
 
     pub fn file_size(&self) -> u64 {
-        std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
+        std::fs::metadata(&self.video_path).map(|m| m.len()).unwrap_or(0)
     }
 
     pub fn frame_count(&self) -> u64 {
@@ -612,7 +623,8 @@ impl Recording {
     }
 
     pub fn stop(self) -> Result<u64, String> {
-        match self.backend {
+        let wavs = self.audio.map(|a| a.stop()).unwrap_or_default();
+        let count = match self.backend {
             Backend::Wgc { control, frames, .. } => {
                 let handler = control.callback();
                 control.stop().map_err(|e| e.to_string())?;
@@ -620,7 +632,7 @@ impl Recording {
                 if let Some(encoder) = encoder {
                     encoder.finish().map_err(|e| e.to_string())?;
                 }
-                Ok(frames.load(Ordering::Relaxed))
+                frames.load(Ordering::Relaxed)
             }
             Backend::Ffmpeg { mut child } => {
                 if let Some(mut stdin) = child.stdin.take() {
@@ -629,8 +641,44 @@ impl Recording {
                     drop(stdin);
                 }
                 let _ = child.wait();
-                Ok(0)
+                0
+            }
+        };
+
+        if self.video_path != self.path {
+            if wavs.is_empty() {
+                let _ = std::fs::rename(&self.video_path, &self.path);
+            } else {
+                let mut cmd = Command::new("ffmpeg");
+                cmd.args(["-hide_banner", "-loglevel", "error", "-i"]).arg(&self.video_path);
+                for w in &wavs {
+                    cmd.arg("-i").arg(w);
+                }
+                if wavs.len() == 2 {
+                    cmd.args([
+                        "-filter_complex", "[1:a][2:a]amix=inputs=2:duration=longest:normalize=0[aout]",
+                        "-map", "0:v:0", "-map", "[aout]",
+                    ]);
+                } else {
+                    cmd.args(["-map", "0:v:0", "-map", "1:a:0"]);
+                }
+                let ok = cmd
+                    .args(["-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-shortest", "-y"])
+                    .arg(&self.path)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok {
+                    let _ = std::fs::remove_file(&self.video_path);
+                } else {
+                    let _ = std::fs::rename(&self.video_path, &self.path);
+                }
+                for w in &wavs {
+                    let _ = std::fs::remove_file(w);
+                }
             }
         }
+        Ok(count)
     }
 }

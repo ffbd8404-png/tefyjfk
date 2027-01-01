@@ -512,7 +512,6 @@ async function doRecord(reg: [number, number, number, number] | null): Promise<v
       : (selDisplay.value || "monitor:0");
     const fpsNum = state.fps === "auto" ? 30 : Number(state.fps);
     targetFpsNum = fpsNum;
-    const mic = state.micAudio ? (selMic.value || null) : null;
 
     const [path, canPause] = await invoke<[string, boolean]>("start", {
       fps: fpsNum,
@@ -522,7 +521,8 @@ async function doRecord(reg: [number, number, number, number] | null): Promise<v
       brightness: state.brightness,
       contrast: state.contrast,
       region: reg,
-      micDevice: mic,
+      systemAudio: state.sysAudio,
+      micAudio: state.micAudio,
     });
     activeMs = 0;
     lastTick = Date.now();

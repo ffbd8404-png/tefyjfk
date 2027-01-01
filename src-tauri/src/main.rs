@@ -91,7 +91,8 @@ fn start(
     brightness: i32,
     contrast: i32,
     region: Option<(u32, u32, u32, u32)>,
-    mic_device: Option<String>,
+    system_audio: bool,
+    mic_audio: bool,
 ) -> Result<(String, bool), String> {
     let mut current = session.0.lock().map_err(|e| e.to_string())?;
     if current.is_some() {
@@ -99,16 +100,14 @@ fn start(
     }
     let folder = recordings_dir(&app)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
-    let ext = if preset == "gpu" && color_mode == "420" && region.is_none() && mic_device.is_none() && brightness == 0 && contrast == 0 && !target.starts_with("window:") {
-        "mkv"
-    } else if target.starts_with("window:") || preset == "gpu" && color_mode == "420" && region.is_none() && mic_device.is_none() && brightness == 0 && contrast == 0 {
+    let ext = if target.starts_with("window:") || (preset == "gpu" && color_mode == "420" && region.is_none() && brightness == 0 && contrast == 0) {
         "mp4"
     } else {
         "mkv"
     };
     let path = folder.join(format!("rs_{stamp}.{ext}"));
     let recording = Recording::start(
-        path, fps, &preset, &color_mode, &target, brightness, contrast, region, mic_device.as_deref(),
+        path, fps, &preset, &color_mode, &target, brightness, contrast, region, system_audio, mic_audio,
     )?;
     let shown = recording.path.display().to_string();
     let can_pause = recording.supports_pause();
