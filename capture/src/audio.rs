@@ -49,20 +49,24 @@ fn finalize_wav_header(file: &mut File, data_bytes: u32) {
 
 /// Keeps the Windows audio engine rendering silent packets so WASAPI loopback
 /// never stalls when no application is playing sound.
-fn start_silent_render(stop: Arc<AtomicBool>) -> Option<JoinHandle<()>> {
-    let dev = get_default_device(&Direction::Render).ok()?;
-    let mut client = dev.get_iaudioclient().ok()?;
-    let fmt = client.get_mixformat().ok()?;
-    client.initialize_client(&fmt, 200_000, &Direction::Render, &ShareMode::Shared, false).ok()?;
-    let render = client.get_audiorenderclient().ok()?;
-    let buf_frames = client.get_bufferframecount().ok()? as usize;
-    let align = usize::from(fmt.get_nchannels()) * usize::from(fmt.get_bitspersample() / 8);
-    let silence = vec![0u8; buf_frames * align];
-    let _ = render.write_to_device(buf_frames, &silence, None);
-    client.start_stream().ok()?;
-
-    Some(thread::spawn(move || {
+fn start_silent_render(stop: Arc<AtomicBool>) -> JoinHandle<()> {
+    thread::spawn(move || {
         let _ = initialize_mta();
+        let Ok(dev) = get_default_device(&Direction::Render) else { return };
+        let Ok(mut client) = dev.get_iaudioclient() else { return };
+        let Ok(fmt) = client.get_mixformat() else { return };
+        if client.initialize_client(&fmt, 200_000, &Direction::Render, &ShareMode::Shared, false).is_err() {
+            return;
+        }
+        let Ok(render) = client.get_audiorenderclient() else { return };
+        let Ok(buf_frames) = client.get_bufferframecount() else { return };
+        let buf_frames = buf_frames as usize;
+        let align = usize::from(fmt.get_nchannels()) * usize::from(fmt.get_bitspersample() / 8);
+        let silence = vec![0u8; buf_frames * align];
+        let _ = render.write_to_device(buf_frames, &silence, None);
+        if client.start_stream().is_err() {
+            return;
+        }
         while !stop.load(Ordering::Relaxed) {
             if let Ok(pad) = client.get_current_padding() {
                 let avail = buf_frames.saturating_sub(pad as usize);
@@ -76,7 +80,7 @@ fn start_silent_render(stop: Arc<AtomicBool>) -> Option<JoinHandle<()>> {
             thread::sleep(Duration::from_millis(10));
         }
         let _ = client.stop_stream();
-    }))
+    })
 }
 
 fn spawn_capture_thread(
@@ -88,7 +92,7 @@ fn spawn_capture_thread(
         let _ = initialize_mta();
         let is_loopback = matches!(device_dir, Direction::Render);
         let silence_handle = if is_loopback {
-            start_silent_render(stop.clone())
+            Some(start_silent_render(stop.clone()))
         } else {
             None
         };
