@@ -1,13 +1,59 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Pro Recorder</title>
 <style>
-body{margin:0;padding:28px;background:#101218;color:#f5f5f7;font:14px "Segoe UI",sans-serif;text-align:center}
-select,button{font:inherit;border:0;border-radius:999px;padding:11px 22px;margin:6px;background:#2c313f;color:#fff}
-#toggle{background:#ff453a;min-width:160px}#clock{font-size:34px;margin:14px}#status{color:#98a0b3;word-break:break-all}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:#101218;color:#f5f5f7;font:13.5px "Segoe UI",sans-serif}
+  h2{margin:0 0 14px;font-size:17px;font-weight:600;display:flex;align-items:center;justify-content:space-between}
+  .card{background:#181b24;border:1px solid #262b38;border-radius:14px;padding:14px;margin-bottom:12px}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+  .row:last-child{margin-bottom:0}
+  label{color:#a8b0c3;font-size:12.5px;min-width:74px}
+  select,button{font:inherit;border:0;border-radius:10px;padding:8px 12px;background:#252a38;color:#fff;cursor:pointer}
+  select{flex:1;min-width:0}
+  button{border-radius:999px;padding:9px 18px;font-weight:600}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  .btn-rec{background:#ff453a;flex:1}
+  .btn-sec{background:#2c313f}
+  .btn-pause{background:#ff9f0a;color:#101218}
+  .actions{display:flex;gap:8px;align-items:center}
+  #status{color:#98a0b3;font-size:12px;line-height:1.45;word-break:break-word;margin-top:10px}
+  .chk{display:flex;align-items:center;gap:8px;color:#d6dce8;font-size:13px;cursor:pointer}
+  .bar{display:none;align-items:center;justify-content:space-between;gap:10px;height:100%}
+  body.recording{padding:10px 14px}
+  body.recording .setup{display:none}
+  body.recording .bar{display:flex}
+  .dot{width:10px;height:10px;border-radius:50%;background:#ff453a;flex-shrink:0}
+  .dot.paused{background:#ff9f0a}
+  #clock{font-size:18px;font-weight:700;font-variant-numeric:tabular-nums;min-width:56px}
 </style></head><body>
-<div id="clock">00:00</div>
-<select id="fps"><option>30</option><option selected>60</option><option>120</option><option>240</option></select>
-<button id="toggle">Start recording</button>
-<p id="status">Step 1: video only, primary monitor. No sound yet.</p>
+<div class="setup">
+  <h2><span>Pro Recorder</span><button id="refresh" class="btn-sec" style="padding:5px 11px;font-size:12px">Refresh</button></h2>
+  <div class="card">
+    <div class="row"><label for="target">Capture</label><select id="target"></select></div>
+    <div class="row"><label for="fps">FPS</label>
+      <select id="fps"><option>30</option><option selected>60</option><option>120</option><option>240</option></select>
+    </div>
+    <div class="row"><label for="quality">Quality</label>
+      <select id="quality">
+        <option value="standard">Standard (Smaller file)</option>
+        <option value="high" selected>High (Crisp text · 25–65 Mbps)</option>
+        <option value="ultra">Ultra (Max bitrate · up to 80 Mbps)</option>
+      </select>
+    </div>
+    <div class="row"><label></label><label class="chk"><input type="checkbox" id="cursor" checked> Show mouse cursor</label></div>
+  </div>
+  <div class="actions">
+    <button id="start" class="btn-rec">Start recording</button>
+    <button id="folder" class="btn-sec">Open folder</button>
+  </div>
+  <div id="status">Hardware GPU capture ready (video-only). Floating bar hides automatically during recording.</div>
+</div>
+
+<div class="bar">
+  <span id="dot" class="dot"></span>
+  <span id="clock">00:00</span>
+  <button id="pause" class="btn-pause">Pause</button>
+  <button id="stop" class="btn-rec" style="flex:0 0 auto">Stop</button>
+</div>
 <script type="module" src="/src/main.ts"></script>
 </body></html>
